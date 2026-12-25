@@ -19,14 +19,13 @@ Output, messages and exit codes are byte for byte those of olaf-rs `08e1029` (CP
 - 41 recorded cases: `node scripts/replay.ts <olaf-rs checkout> <olaf_mem> <olaf_desktop>`
 - 16 tracks, 12 minutes of audio, and 24 odd inputs such as silence, NaN and half a sample
 - 16 tracks matched against each of 3 other reference recordings
-
 - On the emulated ESP32: up to 12 seconds of 15 of the 16 tracks, one being too short (`scripts/esp32-check.ts`)
 
 `blood test` runs the unit tests.
 
 ## On an ESP32
 
-Blood 0.0.22 has no ESP32 target. `scripts/esp32-object.ts` takes the LLVM IR it writes for 32-bit WebAssembly, points it at the ESP32 and compiles it with [Espressif's clang](https://github.com/espressif/llvm-project/releases). `esp32/` is a small Rust program that starts the chip, gives Blood 128 KiB of memory, as olaf-rs does and links it in. The audio is compiled into the firmware: reading a microphone is not ported.
+Blood 0.0.22 has no ESP32 target. `scripts/esp32-object.ts` takes the LLVM IR it writes for 32-bit WebAssembly, points it at the ESP32 and compiles it with [Espressif's clang](https://github.com/espressif/llvm-project/releases). `esp32/` is a small Rust program that starts the chip, links Blood in and gives it 128 KiB of memory, the same as olaf-rs. The audio is compiled into the firmware: reading a microphone is not ported.
 
 ```sh
 node scripts/esp32-object.ts olaf.o <Espressif clang> olaf.chip_assembly.main
