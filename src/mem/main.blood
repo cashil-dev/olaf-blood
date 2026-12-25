@@ -1,0 +1,102 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf.mem
+
+priv fn load_reference() -> Option<olaf.Reference> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let text = match std.sys.Env.var("OLAF_FP_REF_MEM") {
+            .Some(path) => std.sys.Fs.read_text(path)?,
+            .None => olaf.REFERENCE_HEADER,
+        }
+        .Some(olaf.Reference.parse(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn open_reference() -> Option<olaf.Reference> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(r) = load_reference() else {
+        olaf.log("The reference header is unreadable.\n")
+        return .None
+    }
+    let seconds = olaf.fixed(r.audio_duration, 3)
+    olaf.log("Mem DB for '${r.audio_path}', ${seconds}s duration, ${r.fingerprints.len()} fingerprints, ${r.audio_id.to_i32()} identifier\n")
+    .Some(r)
+}
+
+priv fn store_cached(paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    for path in paths {
+        let summary = try { olaf.summarize_cache(std.sys.Fs.read_text(path)?) } catch {
+            _ => {
+                olaf.log("Failed to open file: $path\n")
+                olaf.CacheSummary { lines: 0, last_time: 0 }
+            }
+        }
+        let duration = summary.last_time.to_f32() * olaf.Config.desktop().seconds_per_block()
+        olaf.push_header_metadata(mut out, 0, "(null)", duration, summary.lines)
+    }
+    olaf.emit(out)
+}
+
+priv fn list_unknown(names: [str]) -> u8 needs { std.sys.Stdio } {
+    let out = "audio file path; internal identifier; duration (s); fingerprints (#)\n"
+    for name in names { out.push("$name;;;\n") }
+    olaf.emit(out)
+}
+
+priv fn process(mode: olaf.Mode, args: [str]) -> u8 needs { olaf.CpuClock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let config = olaf.Config.mem()
+    let reference: Option<olaf.Reference> = if mode is .Print { .None } else { open_reference() }
+    if !(mode is .Print) && reference is .None { return 1 }
+    if mode is .Query && args.is_empty() {
+        config.print_result_every = 3.0
+        config.keep_matches_for = 10.0
+        olaf.log("Start listening for incoming raw audio samples piped in over STDIN.\n")
+        let session = olaf.Session { config, mode, reference, out: "" }
+        return session.process_one(.None, "stdin")
+    }
+    let session = olaf.Session { config, mode, reference, out: "" }
+    session.process_pairs(args)
+}
+
+priv fn run(args: [str]) -> u8 needs { olaf.CpuClock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() { return olaf.usage("No filename given\n") }
+    olaf.log("Info: using the mem configuration\n")
+    olaf.warn_without_home()
+    let rest = args[1..]
+    match args[0] {
+        "store" => process(.Store, rest),
+        "query" => process(.Query, rest),
+        "delete" => process(.Delete, rest),
+        "print" => process(.Print, rest),
+        "name_to_id" => {
+            let id = olaf.identifier_id(if rest.is_empty() { "" } else { rest[0] })
+            olaf.emit("$id\n")
+        }
+        "stats" => {
+            let .Some(r) = open_reference() else { return 1 }
+            let count = r.fingerprints.len()
+            olaf.emit("Number of fingerprints in header file: $count\n")
+        }
+        "has" => {
+            if open_reference() is .None { return 1 }
+            list_unknown(rest)
+        }
+        "store_cached" => {
+            if open_reference() is .None { return 1 }
+            store_cached(rest)
+        }
+        name => olaf.unknown_command(name),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, olaf.CpuClock } { run(std.os.args()) }
+}

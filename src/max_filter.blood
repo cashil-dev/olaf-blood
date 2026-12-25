@@ -1,0 +1,179 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv const WINDOW_START: [u8; 82] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 12, 12, 12, 13, 14, 14, 14, 15,
+    15, 16, 16, 17, 17, 18, 19, 19, 19, 21, 21, 22, 22, 23, 23, 25, 25, 25, 26, 26, 26, 27, 27, 27,
+    29, 29, 29, 31, 31, 31, 33, 33, 33, 35, 35, 35, 35, 37, 37, 37, 37, 39, 39, 39, 39, 41, 41, 41,
+    41, 43, 43, 43, 43, 43,
+]
+priv const WINDOW_END: [u8; 82] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 18, 19, 22, 23, 26, 27, 29, 31, 33, 35, 37, 37, 39, 41, 43, 43,
+    47, 51, 51, 53, 53, 55, 55, 59, 63, 63, 63, 67, 67, 71, 71, 75, 75, 79, 79, 79, 83, 83, 83, 87,
+    87, 87, 95, 95, 95, 99, 99, 99, 103, 103, 103, 111, 111, 111, 111, 119, 119, 119, 119, 127,
+    127, 127, 127, 135, 135, 135, 135, 143, 143, 143, 143, 143,
+]
+priv const FIRST_BIN: u64 = 9
+priv const TRANSITION: u64 = 82
+priv const RADIUS: u64 = 51
+priv const TABLE_END: u64 = 144
+priv const LEVELS: u64 = 7
+priv const PADDED: u64 = 512 + 64 + 8
+
+@inline(always)
+priv fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@derive(Copy)
+priv struct Lookup { level: u64, low: u64, high: u64 }
+
+pub struct MaxFilter {
+    priv count: u64
+    priv lookups: Vec<Lookup>
+    priv levels: Vec<Vec<f32>>
+    priv run: Vec<f32>
+    priv scratch: Vec<f32>
+}
+
+pub fn MaxFilter.new(count: u64) -> MaxFilter requires count > TRANSITION + RADIUS + 1 && count <= 512 {
+    MaxFilter {
+        count
+        lookups: Vec.from_fn(TRANSITION - FIRST_BIN) { i =>
+            let low = WINDOW_START[FIRST_BIN + i].to_u64()
+            let high = std.num.min(count, WINDOW_END[FIRST_BIN + i].to_u64())
+            let level: u64 = 0
+            while (2 << level) <= high - low { level += 1 }
+            Lookup { level, low, high: high - (1 << level) }
+        }
+        levels: Vec.from_fn(LEVELS) { _ => Vec.filled(TABLE_END, 0.0) }
+        run: Vec.filled(PADDED, 0.0)
+        scratch: Vec.filled(PADDED, 0.0)
+    }
+}
+
+priv fn order_dependent(values: [f32]) -> bool {
+    let found: u32 = 0
+    for v in values {
+        let bits = v.to_bits()
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 || bits == 0x8000_0000 { found |= 1 }
+    }
+    found != 0
+}
+
+priv fn all_positive(values: [f32]) -> bool {
+    let zero = std.simd.f32x8.splat(0.0)
+    let positive = std.simd.boolx8.splat(true)
+    for k in 0..values.len() / 8 { positive = positive & (std.simd.f32x8.load_slice(values, 8 * k) > zero) }
+    positive.all() && !order_dependent(values[values.len() / 8 * 8..])
+}
+
+pub fn MaxFilter.apply(mut m: MaxFilter, input: [f32], mut maxima: [f32]) {
+    let values = input[..m.count]
+    if !all_positive(values) && order_dependent(values) {
+        max_filter_ordered(values, mut maxima)
+    } else {
+        m.perceptual(input, mut maxima)
+        m.fixed(input, mut maxima)
+    }
+}
+
+@inline(always)
+priv fn larger_of_shifted(from: [f32], shift: u64, count: u64, mut to: [f32]) requires count >= 8 && to.len() >= count {
+    let a = from[..count]
+    let b = from[shift..shift + count]
+    for k in 0..count / 8 {
+        let at = 8 * k
+        std.simd.f32x8.load_slice(a, at).max(std.simd.f32x8.load_slice(b, at)).store_slice(mut to, at)
+    }
+    let last = count - 8
+    std.simd.f32x8.load_slice(a, last).max(std.simd.f32x8.load_slice(b, last)).store_slice(mut to, last)
+}
+
+priv fn MaxFilter.perceptual(mut m: MaxFilter, input: [f32], mut maxima: [f32]) {
+    let n = std.num.min(m.count, TABLE_END)
+    let _ = std.slice.copy_from(mut m.levels[0], input[..n])
+    let width: u64 = 1
+    for level in 1..LEVELS {
+        if 2 * width > n { break }
+        let next = std.mem.take(mut m.levels[level])
+        larger_of_shifted(m.levels[level - 1], width, n + 1 - 2 * width, mut next)
+        m.levels[level] = next
+        width *= 2
+    }
+    for i in 0..m.lookups.len() {
+        let lookup = m.lookups[i]
+        maxima[FIRST_BIN + i] = larger(m.levels[lookup.level][lookup.low], m.levels[lookup.level][lookup.high])
+    }
+}
+
+priv fn MaxFilter.fixed(mut m: MaxFilter, input: [f32], mut maxima: [f32]) {
+    let band = input[TRANSITION - RADIUS..m.count]
+    let n = band.len()
+    let padded = n + 64
+    larger_of_shifted(band, 1, n - 1, mut m.run)
+    m.run[n - 1] = band[n - 1]
+    for i in n..padded { m.run[i] = std.f32.NEG_INFINITY }
+    larger_of_shifted(m.run, 2, padded - 3, mut m.scratch)
+    larger_of_shifted(m.scratch, 4, padded - 7, mut m.run)
+    larger_of_shifted(m.run, 8, padded - 15, mut m.scratch)
+    larger_of_shifted(m.scratch, 16, padded - 31, mut m.run)
+    larger_of_shifted(m.run, 32, padded - 63, mut m.scratch)
+    larger_of_shifted(m.scratch, RADIUS - 12, m.count - TRANSITION, mut maxima[TRANSITION..])
+}
+
+priv fn van_herk_gil_werman(input: [f32], mut maxima: [f32]) {
+    let width = 2 * RADIUS + 1
+    let backward = Vec.filled<f32>(width, 0.0)
+    let j: u64 = 0
+    while j + width <= input.len() {
+        let middle = j + width - 1
+        let best = input[middle]
+        backward[0] = best
+        for k in 1..width {
+            best = larger(best, input[middle - k])
+            backward[k] = best
+        }
+        best = input[middle]
+        maxima[j] = larger(best, backward[width - 1])
+        for k in 1..std.num.min(width, input.len() - middle) {
+            best = larger(best, input[middle + k])
+            maxima[j + k] = larger(best, backward[width - 1 - k])
+        }
+        j += width
+    }
+}
+
+pub fn max_filter_ordered(input: [f32], mut maxima: [f32]) requires input.len() > FIRST_BIN {
+    let count = input.len()
+    let best: u64 = 0
+    let end: u64 = 0
+    for f in FIRST_BIN..std.num.min(count, TRANSITION) {
+        let low = WINDOW_START[f].to_u64()
+        let high = std.num.min(count, WINDOW_END[f].to_u64())
+        if best < low {
+            best = low
+            end = low + 1
+        }
+        while end < high {
+            if input[end] > input[best] { best = end }
+            end += 1
+        }
+        maxima[f] = input[best]
+    }
+    if count <= TRANSITION { return }
+    van_herk_gil_werman(input[TRANSITION - RADIUS..], mut maxima[TRANSITION..])
+    let peak = input[count - 1]
+    let left = count - 1
+    let f = count
+    while f > TRANSITION && f + RADIUS > count {
+        f -= 1
+        while left > f - RADIUS {
+            left -= 1
+            if input[left] > peak { peak = input[left] }
+        }
+        maxima[f] = peak
+    }
+}

@@ -1,0 +1,93 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+@derive(Copy)
+pub struct Config {
+    pub audio_sample_rate: i32
+    pub audio_step_size: u64
+    pub filter_size_time: u64
+    pub min_event_point_magnitude: f32
+    pub min_frequency_bin: u64
+    pub max_frequency_bin: u64
+    pub max_event_point_usages: i32
+    pub max_event_points: u64
+    pub event_point_threshold: u64
+    pub number_of_eps_per_fp: u8
+    pub min_time_distance: i32
+    pub max_time_distance: i32
+    pub min_freq_distance: i32
+    pub max_freq_distance: i32
+    pub max_fingerprints: u64
+    pub max_results: u64
+    pub search_range: u64
+    pub min_match_count: i32
+    pub min_pair_frame_runs: i32
+    pub min_match_time_diff: f32
+    pub keep_matches_for: f32
+    pub print_result_every: f32
+    pub max_db_collisions: u64
+}
+
+pub fn Config.desktop() -> Config {
+    Config {
+        audio_sample_rate: 16000
+        audio_step_size: 128
+        filter_size_time: 24
+        min_event_point_magnitude: 0.001
+        min_frequency_bin: 9
+        max_frequency_bin: 470
+        max_event_point_usages: 10
+        max_event_points: 60
+        event_point_threshold: 30
+        number_of_eps_per_fp: 3
+        min_time_distance: 2
+        max_time_distance: 33
+        min_freq_distance: 1
+        max_freq_distance: 128
+        max_fingerprints: 300
+        max_results: 50
+        search_range: 4
+        min_match_count: 6
+        min_pair_frame_runs: 1
+        min_match_time_diff: 0.0
+        keep_matches_for: 0.0
+        print_result_every: 0.0
+        max_db_collisions: 2500
+    }
+}
+
+pub fn Config.mem() -> Config {
+    Config {
+        number_of_eps_per_fp: 2
+        max_event_point_usages: 20
+        audio_step_size: 256
+        filter_size_time: 12
+        min_time_distance: 1
+        max_time_distance: 17
+        max_results: 10
+        max_event_points: 50
+        max_fingerprints: 30
+        search_range: 5
+        max_db_collisions: 50
+        min_match_count: 4
+        min_pair_frame_runs: 5
+        min_match_time_diff: 1.0
+        ..Config.desktop()
+    }
+}
+
+pub fn Config.chip() -> Config {
+    Config { max_results: 20, print_result_every: 1.0, keep_matches_for: 9.0, ..Config.mem() }
+}
+
+pub fn Config.duration_blocks(c: Config, seconds: f32) -> i32 {
+    (seconds.to_f64() * c.audio_sample_rate.to_f64() / c.audio_step_size.to_f64()).to_i32()
+}
+
+pub fn Config.seconds_per_block(c: Config) -> f32 {
+    c.audio_step_size.to_f32() / c.audio_sample_rate.to_f32()
+}

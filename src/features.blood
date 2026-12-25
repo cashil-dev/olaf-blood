@@ -1,0 +1,43 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub struct Features {
+    priv spectral: Spectral
+    priv peaks: PeakExtractor
+    priv extractor: FingerprintExtractor
+    priv threshold: u64
+    pub frames: u64
+}
+
+pub fn Features.new(c: Config, triplet_limit: u64) -> Features {
+    Features {
+        spectral: Spectral.new(c.audio_step_size)
+        peaks: PeakExtractor.new(c)
+        extractor: FingerprintExtractor.new(c, triplet_limit)
+        threshold: c.event_point_threshold
+        frames: 0
+    }
+}
+
+pub fn Features.push_hop(mut f: Features, samples: [f32]) -> bool {
+    f.extractor.batch.clear()
+    if !f.spectral.push_hop(samples) { return false }
+    let frame = f.frames.to_i32()
+    f.peaks.push(f.spectral.power, frame)
+    f.frames += 1
+    if f.peaks.points.len() > f.threshold { f.extractor.combine(mut f.peaks.points, frame) }
+    true
+}
+
+pub fn Features.finish(mut f: Features) {
+    f.extractor.combine(mut f.peaks.points, f.frames.to_i32())
+}
+
+pub fn Features.batch(f: Features) -> [Fingerprint] { f.extractor.batch.view_of() }
+pub fn Features.fingerprints(f: Features) -> u64 { f.extractor.total }
+pub fn Features.fingerprint_overflows(f: Features) -> u64 { f.extractor.overflows }
+pub fn Features.peak_overflows(f: Features) -> u64 { f.peaks.overflows }

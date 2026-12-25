@@ -1,0 +1,18 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf.desktop
+
+priv fn run(args: [str]) -> u8 needs { olaf.CpuClock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() { return olaf.usage("No filename given\n") }
+    if args[0] != "print" { return olaf.unknown_command(args[0]) }
+    olaf.warn_without_home()
+    let session = olaf.Session { config: olaf.Config.desktop(), mode: .Print, reference: .None, out: "" }
+    session.process_pairs(args[1..])
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, olaf.CpuClock } { run(std.os.args()) }
+}

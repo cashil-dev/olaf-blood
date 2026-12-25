@@ -1,0 +1,55 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub struct Listener {
+    priv config: Config
+    priv samples: Vec<f32>
+    priv oldest: u64
+    priv fft: LaneFft
+    priv peaks: LazyPeaks
+    priv extractor: FingerprintExtractor
+    priv matcher: Matcher
+    priv reference: Reference
+    priv frames: i32
+}
+
+pub fn Listener.new(config: Config, move reference: Reference) -> Listener requires config.audio_step_size == LANE {
+    Listener {
+        config
+        samples: Vec.filled(FFT_SIZE, 0.0)
+        oldest: 0
+        fft: LaneFft.new()
+        peaks: LazyPeaks.new(config)
+        extractor: FingerprintExtractor.new(config, 4)
+        matcher: Matcher.new(config)
+        reference: move reference
+        frames: 0
+    }
+}
+
+pub fn Listener.push_hop(mut l: Listener, samples: [i16], gain: i16, mut out: str) needs { Kernels, Packed } {
+    let at = (l.oldest + 3) % 4 * LANE
+    Kernels.amplify(samples[..LANE], mut l.samples.slice_mut(at, at + LANE), gain)
+    l.peaks.load(mut l.fft, l.samples, l.oldest)
+    l.peaks.push(l.frames)
+    if l.peaks.points.len() > l.config.event_point_threshold {
+        l.extractor.batch.clear()
+        l.extractor.combine(mut l.peaks.points, l.frames)
+        l.match_batch(mut out)
+    }
+    l.oldest = (l.oldest + 1) % 4
+    l.frames += 1
+}
+
+priv fn Listener.match_batch(mut l: Listener, mut out: str) needs { Packed } {
+    let batch = l.extractor.batch.view_of()
+    if batch.is_empty() { return }
+    for f in batch { l.matcher.push(l.reference, f, mut out) }
+    for m in l.matcher.end_batch(batch[batch.len() - 1]) {
+        m.push_csv(if m.match_count > 0 { l.reference.audio_path.clone() } else { "" }, mut out)
+    }
+}

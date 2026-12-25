@@ -1,0 +1,59 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv fn noise(count: u64, seed: u64) -> Vec<f32> {
+    let state = seed
+    Vec.from_fn(count) { _ =>
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        (state >> 44).to_f32() + 1.0
+    }
+}
+
+test "text identifiers hash like the C program" {
+    assert identifier_id("1051039") == 1051039
+    assert identifier_id("4294967295") == 4294967295
+    assert identifier_id("névé.mp3") == 2247364182
+    assert identifier_id("1051039.mp3") == 1395127322
+    assert identifier_id("007") != 7
+}
+
+test "numbers print like printf" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
+    assert fixed(nan, 0) == "nan"
+    assert fixed(-nan, 0) == "-nan"
+    assert fixed(std.f64.INFINITY, 2) == "inf"
+    assert fixed(0.5, 0) == "0"
+    assert fixed(1.5, 0) == "2"
+    assert fixed(1e22, 2) == "10000000000000000000000.00"
+}
+
+test "the fast max filter equals the ordered one" {
+    for count in [200u64, 511, 512] {
+        let filter = MaxFilter.new(count)
+        for seed in 1..40 {
+            let input = noise(512, seed)
+            let fast = Vec.filled<f32>(512, 0.0)
+            let ordered = Vec.filled<f32>(512, 0.0)
+            filter.apply(input, mut fast)
+            max_filter_ordered(input[..count], mut ordered)
+            assert fast == ordered
+        }
+    }
+}
+
+test "packing refuses what does not fit" {
+    assert pack(5, 7) == .Some((5 << 16) | 7)
+    assert pack(1 << 48, 0) == .None
+    assert pack(1, 65536) == .None
+}
+
+test "cache numbers parse like strtoull" {
+    assert leading_u64("  \t42, rest") == 42
+    assert leading_u64("-1") == std.u64.MAX
+    assert leading_u64("18446744073709551616") == std.u64.MAX
+    assert leading_u64("abc") == 0
+}

@@ -1,0 +1,8 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf.chip_assembly
+
+pub fn main() { provide { olaf.chip.Board, olaf.chip.Assembly, olaf.chip.Tuned, olaf.chip.InFlash } { olaf.chip.run() } }

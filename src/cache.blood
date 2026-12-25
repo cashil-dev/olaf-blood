@@ -1,0 +1,54 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv const LINE_LIMIT: u64 = 2047
+
+@derive(Copy)
+pub struct CacheSummary { pub lines: u64, pub last_time: u64 }
+
+pub fn leading_u64(text: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && (text[i] == ' ' || (text[i] >= 9 && text[i] <= 13)) { i += 1 }
+    let negative = i < text.len() && text[i] == '-'
+    if i < text.len() && (text[i] == '-' || text[i] == '+') { i += 1 }
+    let value: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+        let digit = (text[i] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return std.u64.MAX }
+        value = value * 10 + digit
+        i += 1
+    }
+    if negative { 0u64.wrapping_sub(value) } else { value }
+}
+
+priv fn second_field(line: [u8]) -> Option<(u64, u64)> {
+    let seen: u64 = 0
+    let from: u64 = 0
+    for i in 0..line.len() + 1 {
+        if i < line.len() && line[i] != ',' { continue }
+        if i > from {
+            seen += 1
+            if seen == 2 { return .Some((from, i)) }
+        }
+        from = i + 1
+    }
+    .None
+}
+
+pub fn summarize_cache(text: [u8]) -> CacheSummary {
+    let summary = CacheSummary { lines: 0, last_time: 0 }
+    let from: u64 = 0
+    while from < text.len() {
+        let end = from
+        while end < text.len() && end - from < LINE_LIMIT && (end == from || text[end - 1] != '\n') { end += 1 }
+        let line = text[from..end]
+        if second_field(line) is .Some((a, b)) { summary.last_time = leading_u64(line[a..b]) }
+        summary.lines += 1
+        from = end
+    }
+    summary
+}

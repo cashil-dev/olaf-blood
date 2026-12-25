@@ -1,0 +1,110 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub struct Reference {
+    pub fingerprints: Vec<u64>
+    pub audio_id: u32
+    pub audio_path: str
+    pub audio_duration: f64
+}
+
+pub service Packed default Packed.InMemory {
+    fn count(r: Reference) -> u64;
+    fn at(r: Reference, i: u64) -> u64;
+}
+
+pub layer Packed.InMemory: Packed {
+    @inline(always)
+    fn count(r: Reference) -> u64 { r.fingerprints.len() }
+    @inline(always)
+    fn at(r: Reference, i: u64) -> u64 { r.fingerprints[i] }
+}
+
+pub fn pack(key: u64, t1: u32) -> Option<u64> {
+    if key > (std.u64.MAX >> 16) || t1 > 0xffff { return .None }
+    .Some((key << 16) + t1.to_u64())
+}
+
+priv fn assignment(text: str, name: str) -> str fails { std.NotFound } {
+    let from = text.find(name)?
+    let equals = text.find_from("=", from)?
+    let end = text.find_from(";", equals)?
+    text[equals + 1..end].trim().clone()
+}
+
+pub fn Reference.parse(text: str) -> Reference fails { std.NotFound, std.Malformed, std.Overflow } {
+    let fingerprints: Vec<u64> = []
+    if text.contains("olaf_db_mem_fps[]") {
+        let open = text.find_from("{", text.find("olaf_db_mem_fps[]")?)?
+        let close = text.find_from("};", open)?
+        let list = text[open + 1..close].clone()
+        for number in list.split(",") {
+            let digits = number.trim()
+            if !digits.is_empty() { fingerprints.push(std.num.parse_u64(digits)?) }
+        }
+    }
+    let path = assignment(text, "olaf_db_mem_audio_path")?
+    Reference {
+        fingerprints
+        audio_id: std.num.parse_u64(assignment(text, "olaf_db_mem_audio_id")?)?.to_u32()
+        audio_path: path[1..path.len() - 1].clone()
+        audio_duration: std.num.parse_f64(assignment(text, "olaf_db_mem_audio_duration")?)?
+    }
+}
+
+priv fn Reference.probe(r: Reference, key: u64) -> Option<u64> needs { Packed } {
+    let low: u64 = 0
+    let high = Packed.count(r)
+    while low < high {
+        let middle = (low + high) / 2
+        let found = Packed.at(r, middle) >> 16
+        if key < found {
+            high = middle
+        } else if key > found {
+            low = middle + 1
+        } else {
+            return .Some(middle)
+        }
+    }
+    .None
+}
+
+priv fn Reference.first_hit(r: Reference, start: u64, stop: u64) -> Option<u64> needs { Packed } {
+    let key = start
+    while key <= stop && key <= (std.u64.MAX >> 16) {
+        if r.probe(key) is .Some(at) { return .Some(at) }
+        key += 1
+    }
+    .None
+}
+
+pub fn Reference.find(r: Reference, start: u64, stop: u64, limit: u64, mut found: Vec<u64>) -> u64 needs { Packed } {
+    found.clear()
+    let .Some(hit) = r.first_hit(start, stop) else { return 0 }
+    let ignored: u64 = 0
+    let i = hit + 1
+    while i > 0 {
+        i -= 1
+        if !r.take(i, start, stop, limit, mut found, mut ignored) { break }
+    }
+    for k in hit + 1..Packed.count(r) {
+        if !r.take(k, start, stop, limit, mut found, mut ignored) { break }
+    }
+    ignored
+}
+
+priv fn Reference.take(r: Reference, i: u64, start: u64, stop: u64, limit: u64, mut found: Vec<u64>, mut ignored: u64) -> bool needs { Packed } {
+    let packed = Packed.at(r, i)
+    let key = packed >> 16
+    if key < start || key > stop { return false }
+    if found.len() < limit {
+        found.push(((packed & 0xffff) << 32) + r.audio_id.to_u64())
+    } else {
+        ignored += 1
+    }
+    true
+}

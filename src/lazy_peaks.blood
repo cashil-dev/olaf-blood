@@ -1,0 +1,204 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv const BLOCK: u64 = 8
+priv const BLOCKS: u64 = BINS / BLOCK
+priv const WORDS: u64 = BINS / 32
+priv const ROW: u32 = 512
+priv const ROW_BLOCKS: u32 = 64
+priv const NEAR_BINS: u32 = 82
+priv const NEAR_END: u32 = 88
+priv const REACH: u32 = 51
+
+priv struct PeakRow { values: [f32; 512], tops: [u32; 64], marks: [u32; 16] }
+
+pub struct LazyPeaks {
+    priv rows: Vec<PeakRow>
+    priv head: u64
+    priv filled: u64
+    priv first_bin: u64
+    priv count: u64
+    priv loud: u32
+    priv capacity: u64
+    pub points: Vec<EventPoint>
+    pub overflows: u64
+}
+
+@derive(Copy)
+priv struct Window { low: u32, high: u32 }
+
+pub fn LazyPeaks.new(c: Config) -> LazyPeaks requires c.min_event_point_magnitude > 0.0 {
+    LazyPeaks {
+        rows: Vec.from_fn(c.filter_size_time) { _ => PeakRow { values: [0.0; 512], tops: [0; 64], marks: [0; 16] } }
+        head: 0
+        filled: 0
+        first_bin: std.num.max(c.min_frequency_bin, 9)
+        count: c.max_frequency_bin + 1
+        loud: c.min_event_point_magnitude.to_bits()
+        capacity: c.max_event_points
+        points: Vec.with_capacity(c.max_event_points)
+        overflows: 0
+    }
+}
+
+pub fn LazyPeaks.load(mut p: LazyPeaks, mut fft: LaneFft, samples: [f32], oldest: u64) needs { Kernels } {
+    fft.power(samples, oldest, mut p.rows[p.head].values)
+}
+
+@inline(always)
+priv fn bits_at(values: [f32], bin: u32) -> u32 { values[(bin % ROW).to_u64()].to_bits() }
+
+@inline(always)
+priv fn top_at(tops: [u32], block: u32) -> u32 { tops[(block % ROW_BLOCKS).to_u64()] }
+
+@overflow(wrap)
+@inline(always)
+priv fn window_of(bin: u32, count: u32) -> Window {
+    if bin < NEAR_BINS {
+        Window { low: WINDOW_START[bin.to_u64()].to_u32(), high: std.num.min(count, WINDOW_END[bin.to_u64()].to_u32()) }
+    } else {
+        Window { low: bin - REACH, high: std.num.min(count, bin + REACH + 1) }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn any_louder(values: [f32], low: u32, high: u32, than: u32) -> bool {
+    let bin = low
+    while bin < high {
+        if bits_at(values, bin) > than { return true }
+        bin += 1
+    }
+    false
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn exceeds(row: [f32], row_tops: [u32], value: u32, bin: u32, count: u32) -> bool {
+    let values = row[..BINS]
+    let tops = row_tops[..BLOCKS]
+    let w = window_of(bin, count)
+    let from = (w.low + 7) >> 3
+    let to = w.high >> 3
+    if from >= to { return any_louder(values, w.low, w.high, value) }
+    let near = bin >> 3
+    if near >= from && near < to && top_at(tops, near) > value { return true }
+    let block = from
+    while block < to {
+        if top_at(tops, block) > value { return true }
+        block += 1
+    }
+    any_louder(values, w.low, from << 3, value) || any_louder(values, to << 3, w.high, value)
+}
+
+@inline(always)
+priv fn mark(mut marks: [u32], bin: u32) { marks[((bin >> 5) % 16).to_u64()] |= 1u32 << (bin % 32) }
+
+@overflow(wrap)
+@inline(never)
+priv fn find_near_peaks(row: [f32], tops: [u32], mut marks: [u32], first_bin: u32, count: u32, loud: u32) {
+    let values = row[..BINS]
+    let end = std.num.min(NEAR_END, count)
+    let before: u32 = 0
+    let bin = first_bin
+    let value = bits_at(values, bin)
+    while bin < end {
+        let after = if bin + 1 < count { bits_at(values, bin + 1) } else { 0 }
+        if value >= after && value >= before && value >= loud && !exceeds(values, tops, value, bin, count) { mark(mut marks[..WORDS], bin) }
+        before = value
+        value = after
+        bin += 1
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn find_far_peaks(row: [f32], row_tops: [u32], mut marks: [u32], count: u32, loud: u32) {
+    let values = row[..BINS]
+    let tops = row_tops[..BLOCKS]
+    let last = (count + 7) >> 3
+    let before: u32 = 0
+    let block = NEAR_END >> 3
+    let top = top_at(tops, block)
+    while block < last {
+        let after = if block + 1 < last { top_at(tops, block + 1) } else { 0 }
+        if top >= after && top >= before && top >= loud {
+            let bin = block << 3
+            let end = std.num.min(bin + 8, count)
+            while bin < end {
+                if bits_at(values, bin) == top && !exceeds(values, tops, top, bin, count) { mark(mut marks[..WORDS], bin) }
+                bin += 1
+            }
+        }
+        before = top
+        top = after
+        block += 1
+    }
+}
+
+pub fn LazyPeaks.push(mut p: LazyPeaks, frame: i32) needs { Kernels } {
+    p.rows[p.head].find_peaks(p.first_bin.to_u32(), p.count, p.loud)
+    p.head = if p.head + 1 == p.rows.len() { 0 } else { p.head + 1 }
+    p.filled = std.num.min(p.filled + 1, p.rows.len())
+    if p.filled == p.rows.len() { p.collect(frame) }
+}
+
+priv fn PeakRow.find_peaks(mut r: PeakRow, first_bin: u32, count: u64, loud: u32) needs { Kernels } {
+    let full = count / BLOCK
+    let _ = Kernels.block_tops(r.values[..full * BLOCK], mut r.tops[..full])
+    if full * BLOCK < count {
+        let top: u32 = 0
+        for v in r.values[full * BLOCK..count] { top = std.num.max(top, v.to_bits()) }
+        r.tops[full] = top
+    }
+    r.marks = [0; 16]
+    find_near_peaks(r.values, r.tops, mut r.marks, first_bin, count.to_u32(), loud)
+    find_far_peaks(r.values, r.tops, mut r.marks, count.to_u32(), loud)
+}
+
+priv fn LazyPeaks.collect(mut p: LazyPeaks, frame: i32) {
+    let half = p.rows.len() / 2
+    let center = (p.head + half) % p.rows.len()
+    for word in 0..WORDS {
+        let bits = p.rows[center].marks[word]
+        while bits != 0 {
+            let bin = word.to_u32() * 32 + bits.trailing_zeros()
+            let magnitude = p.rows[center].values[bin.to_u64()]
+            if is_loudest_over_time(p.rows, center.to_u32(), bin, p.count.to_u32(), magnitude.to_bits()) {
+                p.add(EventPoint { frequency_bin: bin.to_i32(), time_index: frame - half.to_i32(), magnitude, usages: 0 })
+            }
+            bits &= bits - 1
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn is_loudest_over_time(rows: [PeakRow], center: u32, bin: u32, count: u32, magnitude: u32) -> bool {
+    let size = rows.len().to_u32()
+    let before = center
+    let after = center
+    let step: u32 = 0
+    while step < size / 2 {
+        after = if after + 1 == size { 0 } else { after + 1 }
+        before = if before == 0 { size - 1 } else { before - 1 }
+        if rows[after.to_u64()].is_louder(bin, count, magnitude) || rows[before.to_u64()].is_louder(bin, count, magnitude) { return false }
+        step += 1
+    }
+    true
+}
+
+@inline(always)
+priv fn PeakRow.is_louder(r: PeakRow, bin: u32, count: u32, magnitude: u32) -> bool { exceeds(r.values, r.tops, magnitude, bin, count) }
+
+priv fn LazyPeaks.add(mut p: LazyPeaks, point: EventPoint) {
+    if p.points.len() == p.capacity {
+        p.overflows += 1
+    } else {
+        p.points.push(point)
+    }
+}

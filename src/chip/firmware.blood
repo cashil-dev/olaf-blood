@@ -1,0 +1,69 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf.chip
+
+pub extern service Board {
+    fn read(mut samples: [i16]) -> std.ffi.CSize = "olaf_board_read";
+    fn reference_size() -> std.ffi.CSize = "olaf_board_reference_size";
+    fn fingerprint(at: std.ffi.CSize) -> u64 = "olaf_board_fingerprint";
+    fn reference_id() -> u32 = "olaf_board_reference_id";
+    fn read_reference_path(mut path: [u8]) -> std.ffi.CSize = "olaf_board_read_path";
+    fn print(text: [u8]) = "olaf_board_print";
+}
+
+pub extern service Assembly {
+    fn first_two_passes(@ptr a: [f32], @ptr b: [f32], @ptr c: [f32], @ptr d: [f32], @ptr window: [f32], @ptr mut out: [f32], @ptr table: [f32]) = "olaf_first_two_passes";
+    fn pass_16(@ptr input: [f32], @ptr mut out: [f32], @ptr table: [f32]) = "olaf_pass_16";
+    fn pass_64(@ptr input: [f32], @ptr mut out: [f32], @ptr table: [f32]) = "olaf_pass_64";
+    fn combine(@ptr lanes: [f32], @ptr twiddles: [f32], @ptr mut power: [f32]) = "olaf_combine_lanes";
+    fn amplify(@ptr samples: [i16], @ptr mut out: [f32], count: std.ffi.CSize, gain: u32) = "olaf_amplify";
+    fn block_tops(@ptr values: [f32], @ptr mut tops: [u32], count: std.ffi.CSize) -> u32 = "olaf_block_tops";
+}
+
+pub layer Tuned: olaf.Kernels needs { Assembly } {
+    fn first_two_passes(a: [f32], b: [f32], c: [f32], d: [f32], window: [f32], mut out: [f32], table: [f32]) {
+        Assembly.first_two_passes(a, b, c, d, window, mut out, table)
+    }
+    fn pass_16(input: [f32], mut out: [f32], table: [f32]) { Assembly.pass_16(input, mut out, table) }
+    fn pass_64(input: [f32], mut out: [f32], table: [f32]) { Assembly.pass_64(input, mut out, table) }
+    fn combine(lanes: [f32], twiddles: [f32], mut power: [f32]) { Assembly.combine(lanes, twiddles, mut power) }
+    fn amplify(samples: [i16], mut out: [f32], gain: i16) {
+        Assembly.amplify(samples, mut out, std.ffi.CSize.from_u64(samples.len()), gain.to_u32())
+    }
+    fn block_tops(values: [f32], mut tops: [u32]) -> u32 {
+        Assembly.block_tops(values, mut tops, std.ffi.CSize.from_u64(tops.len()))
+    }
+}
+
+pub layer InFlash: olaf.Packed needs { Board } {
+    fn count(_r: olaf.Reference) -> u64 { Board.reference_size().to_u64() }
+    fn at(_r: olaf.Reference, i: u64) -> u64 { Board.fingerprint(std.ffi.CSize.from_u64(i)) }
+}
+
+priv const LONGEST_PATH: u64 = 256
+
+priv fn reference() -> olaf.Reference needs { Board } {
+    let path: Vec<u8> = Vec.filled(LONGEST_PATH, 0)
+    let length = Board.read_reference_path(mut path).to_u64()
+    let audio_path = str.from_utf8(path[..length].to_vec()) ?? ""
+    olaf.Reference { fingerprints: [], audio_id: Board.reference_id(), audio_path, audio_duration: 0.0 }
+}
+
+pub fn run() needs { Board, olaf.Kernels, olaf.Packed } {
+    let config = olaf.Config.chip()
+    let listener = olaf.Listener.new(config, move reference())
+    let hop: Vec<i16> = Vec.filled(config.audio_step_size, 0)
+    let out: str = ""
+    while Board.read(mut hop).to_u64() == hop.len() {
+        listener.push_hop(hop, 40, mut out)
+        if !out.is_empty() {
+            Board.print(out)
+            out.clear()
+        }
+    }
+}
+
+pub fn main() { provide { Board, olaf.Kernels.Portable, InFlash } { run() } }

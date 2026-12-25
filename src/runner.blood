@@ -1,0 +1,190 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub extern service CpuClock {
+    fn clock() -> i64 = "clock";
+}
+
+priv fn cpu_seconds() -> f64 needs { CpuClock } { CpuClock.clock().to_f64() / 1e6 }
+
+priv const READ_SIZE: u64 = 1 << 16
+priv const HEADER_CAPACITY: u64 = 100_000
+priv const FLUSH_AT: u64 = 1 << 15
+
+@derive(Copy, Eq)
+pub enum Mode { Store, Query, Delete, Print }
+
+pub fn Mode.past_tense(m: Mode) -> str {
+    match m {
+        .Store => "Stored",
+        .Query => "Matched",
+        .Delete => "Deleted",
+        .Print => "Printed",
+    }
+}
+
+pub enum RunError { Open { reason: str }, Read, Output }
+
+pub struct Audio {
+    priv bytes: std.bytes.Bytes
+    priv at: u64
+    priv ended: bool
+    priv samples: Vec<f32>
+    pub samples_read: u64
+}
+
+pub fn Audio.new(hop: u64) -> Audio {
+    Audio { bytes: std.bytes.Bytes.with_capacity(READ_SIZE), at: 0, ended: false, samples: Vec.filled(hop, 0.0), samples_read: 0 }
+}
+
+priv fn Audio.fill(mut a: Audio, file: Option<std.os.Fd>, want: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    while !a.ended && a.bytes.len() - a.at < want {
+        a.bytes.consume(a.at)
+        a.at = 0
+        let got = if file is .Some(fd) { std.sys.Fs.read_some(fd, mut a.bytes)? } else { std.sys.Stdio.read_in(mut a.bytes)? }
+        if got == 0 { a.ended = true }
+    }
+}
+
+pub fn Audio.next_hop(mut a: Audio, file: Option<std.os.Fd>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let hop = a.samples.len()
+    a.fill(file, hop * 4)?
+    let count = std.num.min((a.bytes.len() - a.at) / 4, hop)
+    let from = a.bytes.view_range(a.at, a.at + count * 4)
+    let i: u64 = 0
+    while i + 8 <= count {
+        std.simd.f32x8.load(from, i * 4).store_slice(mut a.samples, i)
+        i += 8
+    }
+    while i < count {
+        a.samples[i] = std.f32.from_bits(std.bytes.load_u32_le(from, i * 4))
+        i += 1
+    }
+    a.at += count * 4
+    a.samples_read += count
+    count
+}
+
+pub struct Session {
+    pub config: Config
+    pub mode: Mode
+    pub reference: Option<Reference>
+    pub out: str
+}
+
+priv fn Session.flush(mut s: Session) needs { std.sys.Stdio } fails { RunError } {
+    try { std.sys.Stdio.write_out(s.out)? } catch { std.sys.IoError { .. } => fail .Output }
+    s.out.clear()
+}
+
+pub fn log(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn Session.process(mut s: Session, raw_path: Option<str>, name: str) needs { CpuClock, std.sys.Fs, std.sys.Stdio } fails { RunError } {
+    let file: Option<std.os.Fd> = if raw_path is .Some(path) {
+        try { .Some(std.sys.Fs.open(path, .Read)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                log("Audio file $path not found or unreadable.\n")
+                fail .Open { reason: kind.message() }
+            }
+        }
+    } else {
+        .None
+    }
+    let outcome = try s.run(file, name)
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    outcome?
+}
+
+priv fn Session.run(mut s: Session, file: Option<std.os.Fd>, name: str) needs { CpuClock, std.sys.Fs, std.sys.Stdio } fails { RunError } {
+    let started = cpu_seconds()
+    let c = s.config
+    let audio = Audio.new(c.audio_step_size)
+    let features = Features.new(c, if s.mode is .Query { 4 } else { 2 })
+    let matcher = Matcher.new(c)
+    let packed: Vec<u64> = []
+    let store_failed = false
+    if s.mode is .Print { s.out.push("fp_hash, t1, f1, m1, t2, f2, m2, t3, f3, m3\n") }
+    loop {
+        let count = try { audio.next_hop(file)? } catch {
+            std.sys.IoError { .. } => {
+                log("Error while reading audio file\n")
+                fail .Read
+            }
+        }
+        let processed = features.push_hop(audio.samples[..count])
+        s.consume(features.batch(), mut matcher, mut packed, mut store_failed)
+        if processed && name == "stdin" && features.frames % 100 == 0 {
+            let time = fixed(audio.samples_read.to_f64() / c.audio_sample_rate.to_f64(), 3)
+            log("Time: ${time}s  fps: ${features.fingerprints()} \n")
+        }
+        if s.out.len() >= FLUSH_AT { s.flush()? }
+        if count < c.audio_step_size { break }
+    }
+    features.finish()
+    s.consume(features.batch(), mut matcher, mut packed, mut store_failed)
+    if features.peak_overflows() + features.fingerprint_overflows() != 0 {
+        log("FFT capacity reached: ${features.peak_overflows()} dropped peaks, ${features.fingerprint_overflows()} fingerprint overflows\n")
+    }
+    let duration = audio.samples_read.to_f64() / c.audio_sample_rate.to_f64()
+    match s.mode {
+        .Query => s.report(matcher.results()),
+        .Store => {
+            packed.sort_u64()
+            if !store_failed { push_header_fingerprints(mut s.out, packed) }
+            push_header_metadata(mut s.out, identifier_id(name), clip_path(name), duration.to_f32(), features.fingerprints())
+        }
+        _ => {}
+    }
+    s.flush()?
+    let cpu = cpu_seconds() - started
+    let total = features.fingerprints()
+    let rate = fixed(total.to_f64() / duration, 0)
+    let speed = fixed(duration / cpu, 0)
+    log("${s.mode.past_tense()} $total fp's from ${fixed(duration, 1)}s ($rate fp/s) in ${fixed(cpu, 3)}s ($speed times realtime)\n")
+}
+
+priv fn clip_path(name: str) -> str { name[..name.floor_char_boundary(std.num.min(name.len(), 511))].clone() }
+
+priv fn Session.report(mut s: Session, matches: [Match]) {
+    for m in matches {
+        let path = if s.reference is .Some(r) && m.match_count > 0 { clip_path(r.audio_path) } else { "" }
+        m.push_csv(path, mut s.out)
+    }
+}
+
+priv fn Session.consume(mut s: Session, batch: [Fingerprint], mut matcher: Matcher, mut packed: Vec<u64>, mut store_failed: bool) needs { std.sys.Stdio } {
+    if batch.is_empty() { return }
+    match s.mode {
+        .Print => for f in batch { f.push_csv(mut s.out) },
+        .Delete => {}
+        .Store => for f in batch {
+            if store_failed { break }
+            if packed.len() == HEADER_CAPACITY {
+                log("Memory index capacity exceeded. Refusing to emit an incomplete index.\n")
+                store_failed = true
+            } else if pack(f.key(), f.a.time_index.to_u32()) is .Some(value) {
+                packed.push(value)
+            } else {
+                log("Memory index requires a 48-bit hash and a 16-bit timestamp. Refusing to emit an invalid index.\n")
+                store_failed = true
+            }
+        },
+        .Query => {
+            let messages: str = ""
+            if s.reference is .Some(r) {
+                provide { Packed.InMemory } { for f in batch { matcher.push(r, f, mut messages) } }
+            }
+            if !messages.is_empty() { log(messages) }
+            s.report(matcher.end_batch(batch[batch.len() - 1]))
+        }
+    }
+}

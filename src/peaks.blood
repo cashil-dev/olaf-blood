@@ -1,0 +1,111 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv const MASKS: u64 = BINS / 8
+
+@derive(Copy, Eq, Show)
+pub struct EventPoint {
+    pub frequency_bin: i32
+    pub time_index: i32
+    pub magnitude: f32
+    pub usages: i32
+}
+
+pub struct PeakExtractor {
+    priv rows: u64
+    priv maxima: Vec<f32>
+    priv masks: Vec<u8>
+    priv filter: MaxFilter
+    priv head: u64
+    priv filled: u64
+    priv first_bin: u64
+    priv last_bin: u64
+    priv min_magnitude: f32
+    priv capacity: u64
+    pub points: Vec<EventPoint>
+    pub overflows: u64
+}
+
+pub fn PeakExtractor.new(c: Config) -> PeakExtractor {
+    PeakExtractor {
+        rows: c.filter_size_time
+        maxima: Vec.filled(c.filter_size_time * BINS, 0.0)
+        masks: Vec.filled(c.filter_size_time * MASKS, 0)
+        filter: MaxFilter.new(c.max_frequency_bin + 1)
+        head: 0
+        filled: 0
+        first_bin: std.num.max(c.min_frequency_bin, 9)
+        last_bin: c.max_frequency_bin
+        min_magnitude: c.min_event_point_magnitude
+        capacity: c.max_event_points
+        points: Vec.with_capacity(c.max_event_points)
+        overflows: 0
+    }
+}
+
+pub fn PeakExtractor.push(mut p: PeakExtractor, power: [f32], frame: i32) {
+    p.record(power)
+    p.head = (p.head + 1) % p.rows
+    p.filled = std.num.min(p.filled + 1, p.rows)
+    if p.filled == p.rows { p.collect(frame) }
+}
+
+priv fn PeakExtractor.record(mut p: PeakExtractor, power: [f32]) {
+    let row = p.maxima.slice_mut(p.head * BINS, (p.head + 1) * BINS)
+    let mask = p.masks.slice_mut(p.head * MASKS, (p.head + 1) * MASKS)
+    p.filter.apply(power, mut row)
+    let loud = std.simd.f32x8.splat(p.min_magnitude)
+    let low = p.first_bin / 8
+    let high = p.last_bin / 8
+    for byte in low..=high {
+        let values = std.simd.f32x8.load_slice(power, byte * 8)
+        let best = std.simd.f32x8.load_slice(row, byte * 8)
+        mask[byte] = ((values >= loud) & (values == best)).bitmask().to_u8()
+    }
+    mask[low] &= (0xffu32 << (p.first_bin % 8).to_u32()).to_u8()
+    mask[high] &= (0xffu32 >> (7 - p.last_bin % 8).to_u32()).to_u8()
+    for byte in low..=high {
+        let bits = mask[byte]
+        while bits != 0 {
+            let bin = byte * 8 + bits.trailing_zeros().to_u64()
+            row[bin] = power[bin]
+            bits &= bits - 1
+        }
+    }
+}
+
+priv fn PeakExtractor.collect(mut p: PeakExtractor, frame: i32) {
+    let half = p.rows / 2
+    let center = (p.head + half) % p.rows
+    for byte in 0..MASKS {
+        let bits = p.masks[center * MASKS + byte]
+        while bits != 0 {
+            let bin = byte * 8 + bits.trailing_zeros().to_u64()
+            let magnitude = p.maxima[center * BINS + bin]
+            if p.is_loudest_over_time(bin, magnitude) {
+                p.add(EventPoint { frequency_bin: bin.to_i32(), time_index: frame - half.to_i32(), magnitude, usages: 0 })
+            }
+            bits &= bits - 1
+        }
+    }
+}
+
+priv fn PeakExtractor.is_loudest_over_time(p: PeakExtractor, bin: u64, magnitude: f32) -> bool {
+    if !(magnitude >= -10_000_000.0) { return false }
+    for row in 0..p.rows {
+        if p.maxima[row * BINS + bin] > magnitude { return false }
+    }
+    true
+}
+
+priv fn PeakExtractor.add(mut p: PeakExtractor, point: EventPoint) {
+    if p.points.len() == p.capacity {
+        p.overflows += 1
+    } else {
+        p.points.push(point)
+    }
+}

@@ -1,0 +1,75 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub const BINS: u64 = 512
+
+pub struct Spectral {
+    priv hop: u64
+    priv fft: Fft
+    priv history: Vec<f32>
+    priv start: u64
+    priv primed: bool
+    pub power: Vec<f32>
+}
+
+pub fn Spectral.new(hop: u64) -> Spectral requires hop > 0 && hop <= FFT_SIZE {
+    Spectral {
+        hop
+        fft: Fft.new()
+        history: Vec.filled(2 * FFT_SIZE, 0.0)
+        start: 0
+        primed: false
+        power: Vec.filled(BINS, 0.0)
+    }
+}
+
+priv fn Spectral.slide(mut s: Spectral, samples: [f32]) {
+    if s.start + s.hop + FFT_SIZE > s.history.len() {
+        s.history.copy_within(0, s.start + s.hop, FFT_SIZE - s.hop)
+        s.start = 0
+    } else {
+        s.start += s.hop
+    }
+    let from = s.start + FFT_SIZE - s.hop
+    let fresh = s.history.slice_mut(from, s.start + FFT_SIZE)
+    let _ = fresh.copy_from(samples)
+    for i in samples.len()..fresh.len() { fresh[i] = 0.0 }
+}
+
+pub fn Spectral.push_hop(mut s: Spectral, samples: [f32]) -> bool requires samples.len() <= s.hop {
+    if !s.primed {
+        if samples.len() < s.hop { return false }
+        s.slide(samples)
+        s.primed = true
+        return false
+    }
+    s.slide(samples)
+    s.transform()
+    true
+}
+
+priv fn Spectral.transform(mut s: Spectral) {
+    let window: [f32] = HAMMING_1024
+    let frame: [f32] = s.history.view_of()[s.start..s.start + FFT_SIZE]
+    let input = s.fft.input()
+    for i in 0..FFT_SIZE / 4 {
+        input[i] = std.simd.f32x4.load_slice(frame, 4 * i) * std.simd.f32x4.load_slice(window, 4 * i)
+    }
+    s.fft.forward()
+    power_spectrum(s.fft.output(), mut s.power[..BINS])
+}
+
+@inline(always)
+priv fn power_spectrum(bins: [simd<f32, 4>], mut power: [f32]) {
+    for i in 0..BINS / 4 {
+        let a = bins[2 * i]
+        let b = bins[2 * i + 1]
+        let re = std.simd.f32x4.from_array([a.lane(0), a.lane(2), b.lane(0), b.lane(2)])
+        let im = std.simd.f32x4.from_array([a.lane(1), a.lane(3), b.lane(1), b.lane(3)])
+        (re * re + im * im).store_slice(mut power, 4 * i)
+    }
+}

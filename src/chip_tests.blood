@@ -1,0 +1,61 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv fn quiet_noise(count: u64, seed: u64) -> Vec<f32> {
+    noise(count, seed).map { v => (v - 524288.0) / 524288.0 }
+}
+
+test "the one-lane transform equals the four-lane one" { provide { Kernels.Portable } { compare_transforms() } }
+
+priv fn compare_transforms() needs { Kernels } {
+    let window: [f32] = HAMMING_1024
+    let lanes = LaneFft.new()
+    let vectors = Fft.new()
+    for seed in 1..60 {
+        let samples = quiet_noise(FFT_SIZE, seed)
+        let oldest = seed % 4
+        let power: Vec<f32> = Vec.filled(BINS, 0.0)
+        lanes.power(samples, oldest, mut power)
+        let ordered: Vec<f32> = Vec.from_fn(FFT_SIZE) { i => samples[(i + oldest * LANE) % FFT_SIZE] }
+        let input = vectors.input()
+        for i in 0..FFT_SIZE / 4 {
+            input[i] = std.simd.f32x4.load_slice(ordered, 4 * i) * std.simd.f32x4.load_slice(window, 4 * i)
+        }
+        vectors.forward()
+        let expected: Vec<f32> = Vec.filled(BINS, 0.0)
+        power_spectrum(vectors.output(), mut expected)
+        assert power == expected
+    }
+}
+
+test "the lazy peaks equal the filtered ones" { provide { Kernels.Portable } { compare_peaks() } }
+
+priv fn compare_peaks() needs { Kernels } {
+    let config = Config.chip()
+    let lazy = LazyPeaks.new(config)
+    let filtered = PeakExtractor.new(config)
+    let kept: u64 = 0
+    for frame in 0..400u64 {
+        let power: Vec<f32> = noise(BINS, frame + 1).map { v => (v % 48.0) * 0.001 }
+        for bin in 0..BINS { lazy.rows[lazy.head].values[bin] = power[bin] }
+        lazy.push(frame.to_i32())
+        filtered.push(power, frame.to_i32())
+        assert lazy.points.len() == filtered.points.len()
+        for i in 0..lazy.points.len() {
+            assert lazy.points[i].frequency_bin == filtered.points[i].frequency_bin
+            assert lazy.points[i].time_index == filtered.points[i].time_index
+            assert lazy.points[i].magnitude == filtered.points[i].magnitude
+        }
+        assert lazy.overflows == filtered.overflows
+        kept += lazy.points.len()
+        if frame % 9 == 0 {
+            lazy.points.clear()
+            filtered.points.clear()
+        }
+    }
+    assert kept > 0
+}

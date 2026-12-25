@@ -1,0 +1,157 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+@derive(Copy, Eq, Show)
+pub struct Fingerprint {
+    pub a: EventPoint
+    pub b: EventPoint
+    pub c: EventPoint
+}
+
+priv fn flag(on: bool, bit: u64) -> u64 { if on { bit } else { 0 } }
+
+pub fn Fingerprint.key(f: Fingerprint) -> u64 {
+    let a = f.a.frequency_bin
+    let b = f.b.frequency_bin
+    let c = f.c.frequency_bin
+    let ab = distance(a, b)
+    let bc = distance(b, c)
+    let first = f.b.time_index - f.a.time_index
+    let second = f.c.time_index - f.b.time_index
+    let decay = if second > 0 && a == c {
+        if f.a.magnitude > 4.0 * f.c.magnitude {
+            1
+        } else if f.c.magnitude > 4.0 * f.a.magnitude {
+            2
+        } else {
+            0u64
+        }
+    } else {
+        0
+    }
+    let low_bin_detail = if second > 0 && a < 16 { (ab >> 1) & 1 } else { 0 }
+    ((first + second).to_u64() & 63)
+        | flag(a > b, 1 << 6)
+        | flag(b > c, 1 << 7)
+        | flag(c > a, 1 << 8)
+        | (decay << 9)
+        | (low_bin_detail << 11)
+        | flag(first > second, 1 << 12)
+        | flag(ab > bc, 1 << 13)
+        | (((a.to_u64() >> 1) & 255) << 14)
+        | (((ab >> 2) & 63) << 22)
+        | (((bc >> 2) & 63) << 28)
+}
+
+@inline(always)
+priv fn distance(a: i32, b: i32) -> u64 { (if a > b { a - b } else { b - a }).to_u64() }
+
+pub struct FingerprintExtractor {
+    priv config: Config
+    priv triplet_limit: u64
+    pub batch: Vec<Fingerprint>
+    pub total: u64
+    pub overflows: u64
+}
+
+pub fn FingerprintExtractor.new(config: Config, triplet_limit: u64) -> FingerprintExtractor {
+    FingerprintExtractor {
+        config
+        triplet_limit
+        batch: Vec.with_capacity(config.max_fingerprints)
+        total: 0
+        overflows: 0
+    }
+}
+
+@inline(always)
+priv fn Config.joins(c: Config, from: EventPoint, to: EventPoint) -> bool {
+    let gap = distance(from.frequency_bin, to.frequency_bin)
+    to.time_index - from.time_index >= c.min_time_distance
+        && gap >= c.min_freq_distance.to_u64()
+        && gap <= c.max_freq_distance.to_u64()
+}
+
+pub fn FingerprintExtractor.combine(mut x: FingerprintExtractor, mut points: Vec<EventPoint>, frame: i32) {
+    x.batch.clear()
+    if points.is_empty() { return }
+    if x.config.number_of_eps_per_fp == 2 {
+        x.combine_pairs(mut points, frame)
+    } else {
+        x.combine_triplets(points, frame)
+    }
+    x.total += x.batch.len()
+    let cutoff = points[points.len() - 1].time_index - x.config.max_time_distance
+    let max_usages = x.config.max_event_point_usages
+    points.retain { p => p.time_index > cutoff && p.usages != max_usages }
+}
+
+priv fn FingerprintExtractor.combine_triplets(mut x: FingerprintExtractor, points: [EventPoint], frame: i32) {
+    let max_time = x.config.max_time_distance
+    for i in 0..points.len() {
+        let a = points[i]
+        if a.time_index > frame - max_time { return }
+        let start = x.batch.len()
+        for j in i + 1..points.len() {
+            let b = points[j]
+            if b.time_index - a.time_index > max_time { break }
+            if !x.config.joins(a, b) { continue }
+            for k in j + 1..points.len() {
+                let c = points[k]
+                if c.time_index - b.time_index > max_time { break }
+                if x.config.joins(b, c) && !x.keep_strongest(start, Fingerprint { a, b, c }) { return }
+            }
+        }
+    }
+}
+
+priv fn Fingerprint.strength(f: Fingerprint) -> f32 { f.b.magnitude * f.c.magnitude }
+
+priv fn FingerprintExtractor.keep_strongest(mut x: FingerprintExtractor, start: u64, f: Fingerprint) -> bool {
+    let slot = x.batch.len()
+    if slot - start < x.triplet_limit {
+        if slot < x.config.max_fingerprints {
+            x.batch.push(f)
+            return true
+        }
+        x.overflows += 1
+    }
+    if slot == start { return false }
+    let weakest = start
+    let low = std.f32.INFINITY
+    for k in start..slot {
+        let strength = x.batch[k].strength()
+        if strength < low {
+            weakest = k
+            low = strength
+        }
+    }
+    if !(f.strength() <= low) { x.batch[weakest] = f }
+    true
+}
+
+priv fn FingerprintExtractor.combine_pairs(mut x: FingerprintExtractor, mut points: [EventPoint], frame: i32) {
+    let max_usages = x.config.max_event_point_usages
+    let max_time = x.config.max_time_distance
+    for i in 0..points.len() {
+        let a = points[i]
+        if a.frequency_bin == 0 && a.time_index == 0 { return }
+        if a.usages > max_usages || a.time_index > frame - max_time { return }
+        for j in i + 1..points.len() {
+            let b = points[j]
+            if b.usages > max_usages || b.time_index - a.time_index > max_time { break }
+            if !x.config.joins(a, b) { continue }
+            if x.batch.len() == x.config.max_fingerprints {
+                x.overflows += 1
+                continue
+            }
+            x.batch.push(Fingerprint { a, b, c: b })
+            points[i].usages += 1
+            points[j].usages += 1
+        }
+    }
+}

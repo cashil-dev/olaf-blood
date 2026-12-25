@@ -1,0 +1,299 @@
+// This file is a translation of PFFFT, which carries this notice:
+//
+// Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )
+//
+// Based on original fortran 77 code from FFTPACKv4 from NETLIB
+// (http://www.netlib.org/fftpack), authored by Dr Paul Swarztrauber
+// of NCAR, in 1985.
+//
+// As confirmed by the NCAR fftpack software curators, the following
+// FFTPACKv5 license applies to FFTPACKv4 sources. My changes are
+// released under the same terms.
+//
+// FFTPACK license:
+//
+// http://www.cisl.ucar.edu/css/software/fftpack5/ftpk.html
+//
+// Copyright (c) 2004 the University Corporation for Atmospheric
+// Research ("UCAR"). All rights reserved. Developed by NCAR's
+// Computational and Information Systems Laboratory, UCAR,
+// www.cisl.ucar.edu.
+//
+// Redistribution and use of the Software in source and binary forms,
+// with or without modification, is permitted provided that the
+// following conditions are met:
+//
+// - Neither the names of NCAR's Computational and Information Systems
+// Laboratory, the University Corporation for Atmospheric Research,
+// nor the names of its sponsors or contributors may be used to
+// endorse or promote products derived from this Software without
+// specific prior written permission.
+//
+// - Redistributions of source code must retain the above copyright
+// notices, this list of conditions, and the disclaimer below.
+//
+// - Redistributions in binary form must reproduce the above copyright
+// notice, this list of conditions, and the disclaimer below in the
+// documentation and/or other materials provided with the
+// distribution.
+//
+// THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+// EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+// HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+// ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+// SOFTWARE.
+
+namespace olaf
+
+pub const LANE: u64 = 256
+priv const HALF_ROOT: f32 = 0.7071067811865475
+priv const EDGE_PASS: u64 = 4
+
+@derive(Copy)
+priv struct Complex { re: f32, im: f32 }
+
+@derive(Copy)
+priv struct Quad { a: f32, b: f32, c: f32, d: f32 }
+
+@derive(Copy)
+priv struct ComplexQuad { a: Complex, b: Complex, c: Complex, d: Complex }
+
+@inline(always)
+priv fn turned_back(z: Complex, w: Complex) -> Complex {
+    Complex { re: z.re * w.re + z.im * w.im, im: z.im * w.re - z.re * w.im }
+}
+
+@inline(always)
+priv fn turned(z: Complex, w: Complex) -> Complex {
+    Complex { re: z.re * w.re - z.im * w.im, im: z.im * w.re + z.re * w.im }
+}
+
+@inline(always)
+priv fn real_butterfly(v: Quad) -> Quad {
+    let odd = v.b + v.d
+    let even = v.a + v.c
+    Quad { a: odd + even, b: v.a - v.c, c: v.d - v.b, d: even - odd }
+}
+
+@inline(always)
+priv fn last_butterfly(v: Quad) -> Quad {
+    let ti = -HALF_ROOT * (v.b + v.d)
+    let tr = -HALF_ROOT * (v.d - v.b)
+    Quad { a: tr + v.a, b: ti - v.c, c: v.a - tr, d: ti + v.c }
+}
+
+@inline(always)
+priv fn complex_butterfly(v: ComplexQuad) -> ComplexQuad {
+    let tr1 = v.b.re + v.d.re
+    let tr4 = v.d.re - v.b.re
+    let ti1 = v.b.im + v.d.im
+    let ti4 = v.b.im - v.d.im
+    let tr2 = v.a.re + v.c.re
+    let tr3 = v.a.re - v.c.re
+    let ti2 = v.a.im + v.c.im
+    let ti3 = v.a.im - v.c.im
+    ComplexQuad {
+        a: Complex { re: tr1 + tr2, im: ti1 + ti2 }
+        b: Complex { re: tr3 - ti4, im: tr4 - ti3 }
+        c: Complex { re: ti4 + tr3, im: tr4 + ti3 }
+        d: Complex { re: tr2 - tr1, im: ti1 - ti2 }
+    }
+}
+
+@inline(always)
+priv fn complex_at(values: [f32], at: u64) -> Complex { Complex { re: values[at], im: values[at + 1] } }
+
+@inline(always)
+priv fn put(mut out: [f32], at: u64, z: Complex) {
+    out[at] = z.re
+    out[at + 1] = z.im
+}
+
+@inline(always)
+priv fn put_edges(ido: u64, mut out: [f32], head: Quad, tail: Quad) {
+    out[0] = head.a
+    out[2 * ido - 1] = head.b
+    out[2 * ido] = head.c
+    out[4 * ido - 1] = head.d
+    out[ido - 1] = tail.a
+    out[ido] = tail.b
+    out[3 * ido - 1] = tail.c
+    out[3 * ido] = tail.d
+}
+
+@inline(always)
+priv fn put_middle(ido: u64, mut out: [f32], j: u64, z: ComplexQuad) {
+    put(mut out, 2 * j - 1, z.a)
+    put(mut out, 2 * ido - 2 * j - 1, z.b)
+    put(mut out, 2 * ido + 2 * j - 1, z.c)
+    put(mut out, 4 * ido - 2 * j - 1, z.d)
+}
+
+pub service Kernels default Kernels.Portable {
+    fn first_two_passes(a: [f32], b: [f32], c: [f32], d: [f32], window: [f32], mut out: [f32], table: [f32]);
+    fn pass_16(input: [f32], mut out: [f32], table: [f32]);
+    fn pass_64(input: [f32], mut out: [f32], table: [f32]);
+    fn combine(lanes: [f32], twiddles: [f32], mut power: [f32]);
+    fn amplify(samples: [i16], mut out: [f32], gain: i16);
+    fn block_tops(values: [f32], mut tops: [u32]) -> u32;
+}
+
+@inline(always)
+priv fn windowed(a: [f32], b: [f32], c: [f32], d: [f32], window: [f32], at: u64, w: u64) -> Quad {
+    real_butterfly(Quad { a: a[at] * window[w], b: b[at] * window[w + 1], c: c[at] * window[w + 2], d: d[at] * window[w + 3] })
+}
+
+@inline(always)
+priv fn middle(z: Quad) -> Complex { Complex { re: z.b, im: z.c } }
+
+@inline(always)
+priv fn radix4(ido: u64, input: [f32], mut out: [f32], table: [f32]) {
+    let last = ido - 1
+    let head = real_butterfly(Quad { a: input[0], b: input[64], c: input[128], d: input[192] })
+    let tail = last_butterfly(Quad { a: input[last], b: input[last + 64], c: input[last + 128], d: input[last + 192] })
+    put_edges(ido, mut out, head, tail)
+    for j in 1..ido / 2 {
+        let at = 2 * j - 1
+        let w = 6 * j - 5
+        put_middle(ido, mut out, j, complex_butterfly(ComplexQuad {
+            a: complex_at(input, at)
+            b: turned_back(complex_at(input, at + 64), complex_at(table, w))
+            c: turned_back(complex_at(input, at + 128), complex_at(table, w + 2))
+            d: turned_back(complex_at(input, at + 192), complex_at(table, w + 4))
+        }))
+    }
+}
+
+@inline(always)
+priv fn square(re: f32, im: f32) -> f32 { re * re + im * im }
+
+@inline(always)
+priv fn first_block(k: u64, s0: [f32], s1: [f32], s2: [f32], s3: [f32], window: [f32], w: [f32], mut out: [f32]) {
+    let v0 = windowed(s0, s1, s2, s3, window, 4 * k, 16 * k)
+    let v1 = windowed(s0, s1, s2, s3, window, 4 * k + 64, 16 * k + 4)
+    let v2 = windowed(s0, s1, s2, s3, window, 4 * k + 128, 16 * k + 8)
+    let v3 = windowed(s0, s1, s2, s3, window, 4 * k + 192, 16 * k + 12)
+    let head = real_butterfly(Quad { a: v0.a, b: v1.a, c: v2.a, d: v3.a })
+    let tail = last_butterfly(Quad { a: v0.d, b: v1.d, c: v2.d, d: v3.d })
+    put_edges(EDGE_PASS, mut out, head, tail)
+    put_middle(EDGE_PASS, mut out, 1, complex_butterfly(ComplexQuad {
+        a: middle(v0)
+        b: turned_back(middle(v1), complex_at(w, 1))
+        c: turned_back(middle(v2), complex_at(w, 3))
+        d: turned_back(middle(v3), complex_at(w, 5))
+    }))
+}
+
+pub layer Kernels.Portable: Kernels {
+    @inline(never)
+    fn first_two_passes(a: [f32], b: [f32], c: [f32], d: [f32], window: [f32], mut out: [f32], table: [f32]) {
+        let (s0, s1, s2, s3) = (a[..253], b[..253], c[..253], d[..253])
+        let shape = window[..LANE]
+        let w = table[..7]
+        for k in 0..16 { first_block(k, s0, s1, s2, s3, shape, w, mut out[16 * k..16 * k + 16]) }
+    }
+    @inline(never)
+    fn pass_16(input: [f32], mut out: [f32], table: [f32]) { radix4(16, input[..208], mut out[..64], table[..43]) }
+    @inline(never)
+    fn pass_64(input: [f32], mut out: [f32], table: [f32]) { radix4(64, input[..LANE], mut out[..LANE], table[..187]) }
+    @inline(never)
+    fn combine(lanes: [f32], twiddles: [f32], mut power: [f32]) {
+        let values = lanes[..4 * LANE]
+        let w = twiddles[..762]
+        for c in 1..LANE / 2 {
+            let at = 2 * c - 1
+            let t = 6 * c - 6
+            let x = complex_at(values, at)
+            let u = turned(complex_at(values, at + LANE), complex_at(w, t))
+            let y = turned(complex_at(values, at + 2 * LANE), complex_at(w, t + 2))
+            let v = turned(complex_at(values, at + 3 * LANE), complex_at(w, t + 4))
+            let (sr0, dr0, si0, di0) = (x.re + y.re, x.re - y.re, x.im + y.im, x.im - y.im)
+            let (sr1, dr1, si1, di1) = (u.re + v.re, v.re - u.re, u.im + v.im, v.im - u.im)
+            power[c] = square(sr0 + sr1, si0 + si1)
+            power[2 * LANE - c] = square(sr0 - sr1, si1 - si0)
+            power[LANE - c] = square(dr0 + di1, dr1 - di0)
+            power[LANE + c] = square(dr0 - di1, dr1 + di0)
+        }
+    }
+    @overflow(wrap)
+    fn amplify(samples: [i16], mut out: [f32], gain: i16) {
+        for i in 0..std.num.min(samples.len(), out.len()) { out[i] = (samples[i] * gain).to_f32() / 32768.0 }
+    }
+    fn block_tops(values: [f32], mut tops: [u32]) -> u32 {
+        let highest: u32 = 0
+        for block in 0..tops.len() {
+            let row = values[8 * block..8 * block + 8]
+            let top: u32 = 0
+            for i in 0..8 { top = std.num.max(top, row[i].to_bits()) }
+            tops[block] = top
+            highest = std.num.max(highest, top)
+        }
+        highest
+    }
+}
+
+pub struct LaneFft {
+    priv window: Vec<f32>
+    priv first: Vec<f32>
+    priv second: Vec<f32>
+    priv third: Vec<f32>
+    priv combining: Vec<f32>
+    priv lanes: Vec<f32>
+    priv scratch: Vec<f32>
+}
+
+priv fn pass_table(from: u64, ido: u64) -> Vec<f32> {
+    Vec.from_fn(3 * ido - 5) { i =>
+        if i == 0 {
+            -HALF_ROOT
+        } else {
+            let j = (i - 1) / 6
+            let part = (i - 1) % 6
+            std.f32.from_bits(RADIX4_TWIDDLE_BITS[from + part / 2 * ido + 2 * j + part % 2])
+        }
+    }
+}
+
+pub fn LaneFft.new() -> LaneFft {
+    LaneFft {
+        window: Vec.from_fn(FFT_SIZE) { i => HAMMING_1024[i / LANE + i / 16 % 16 * 4 + i / 4 % 4 * 64 + i % 4 * LANE] }
+        first: pass_table(240, 4)
+        second: pass_table(192, 16)
+        third: pass_table(0, 64)
+        combining: Vec.from_fn(762) { i =>
+            let c = i / 6 + 1
+            std.f32.from_bits(FINALIZE_TWIDDLE_BITS[(c / 4 * 6 + i % 6) * 4 + c % 4])
+        }
+        lanes: Vec.filled(4 * LANE, 0.0)
+        scratch: Vec.filled(LANE, 0.0)
+    }
+}
+
+pub fn LaneFft.power(mut f: LaneFft, samples: [f32], oldest: u64, mut power: [f32]) needs { Kernels } {
+    for lane in 0..4 {
+        let a = oldest % 4 * LANE + lane
+        let b = (oldest + 1) % 4 * LANE + lane
+        let c = (oldest + 2) % 4 * LANE + lane
+        let d = (oldest + 3) % 4 * LANE + lane
+        let window = f.window.view_of()[lane * LANE..lane * LANE + LANE]
+        let out = f.lanes.slice_mut(lane * LANE, lane * LANE + LANE)
+        Kernels.first_two_passes(samples[a..a + 253], samples[b..b + 253], samples[c..c + 253], samples[d..d + 253], window, mut out, f.first)
+        for k in 0..4 { Kernels.pass_16(out[16 * k..16 * k + 208], mut f.scratch.slice_mut(64 * k, 64 * k + 64), f.second) }
+        Kernels.pass_64(f.scratch, mut out, f.third)
+    }
+    let v = f.lanes.view_of()[..4 * LANE]
+    let even = v[0] + v[2 * LANE]
+    let odd = v[LANE] + v[3 * LANE]
+    let last = LANE - 1
+    let difference = HALF_ROOT * (v[LANE + last] - v[3 * LANE + last])
+    let sum = HALF_ROOT * (v[LANE + last] + v[3 * LANE + last])
+    power[0] = square(even + odd, even - odd)
+    power[LANE] = square(v[0] - v[2 * LANE], v[3 * LANE] - v[LANE])
+    power[LANE / 2] = square(v[last] + difference, -v[2 * LANE + last] - sum)
+    power[3 * LANE / 2] = square(v[last] - difference, v[2 * LANE + last] - sum)
+    Kernels.combine(f.lanes, f.combining, mut power)
+}

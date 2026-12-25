@@ -1,0 +1,135 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+@derive(Copy, Eq, Show)
+pub struct Match {
+    pub match_count: i32
+    pub query_start: f32
+    pub query_stop: f32
+    pub id: u32
+    pub reference_start: f32
+    pub reference_stop: f32
+}
+
+pub struct Matcher {
+    priv config: Config
+    priv candidates: CandidateTable
+    priv found: Vec<u64>
+    priv last_print_at: i32
+}
+
+pub fn Matcher.new(config: Config) -> Matcher {
+    Matcher { config, candidates: CandidateTable.new(), found: Vec.with_capacity(config.max_db_collisions), last_print_at: 0 }
+}
+
+pub fn Config.search_radius(c: Config, key: u64) -> u64 {
+    if c.number_of_eps_per_fp != 3 { return c.search_range }
+    let first = (key >> 22) & 63
+    let second = (key >> 28) & 63
+    let radius = if first == second { c.search_range / 2 } else { c.search_range }
+    if radius > 1 && ((key >> 14) & 255) < 8 && first < 8 && second < 8 { 1 } else { radius }
+}
+
+priv fn Matcher.tally(mut m: Matcher, query_t1: i32, reference_t1: i32, id: u32, allow_new: bool) {
+    let offset = query_t1.wrapping_sub(reference_t1) >> 2
+    let key = (offset.to_u32().to_u64() << 32) + id.to_u64()
+    if m.candidates.find(key) is .Some(node) {
+        let c = m.candidates.at(node)
+        if c.frame_runs < 5 && c.query_t1 != query_t1 { c.frame_runs += 1 }
+        c.reference_t1 = reference_t1
+        c.query_t1 = query_t1
+        c.match_count += 1
+        c.first_reference_t1 = std.num.min(c.first_reference_t1, reference_t1)
+        c.last_reference_t1 = std.num.max(c.last_reference_t1, reference_t1)
+        m.candidates.set(node, c)
+    } else if allow_new {
+        m.candidates.insert_new(key, Candidate {
+            reference_t1
+            query_t1
+            first_reference_t1: reference_t1
+            last_reference_t1: reference_t1
+            match_count: 1
+            frame_runs: 1
+            id
+        })
+    }
+}
+
+pub fn Matcher.push(mut m: Matcher, reference: Reference, f: Fingerprint, mut log: str) needs { Packed } {
+    let key = f.key()
+    let radius = m.config.search_radius(key)
+    let limit = m.config.max_db_collisions
+    let ignored = reference.find(key.wrapping_sub(radius), key.wrapping_add(radius), limit, mut m.found)
+    for _ in 0..ignored { log.push("Ignored result, max number of results $limit reached\n") }
+    let count = m.found.len()
+    if count >= limit {
+        log.push("Expected less results for fp hash $key, Number of results: $count, search range $radius, max: $limit \n")
+    }
+    let allow_new = m.config.number_of_eps_per_fp != 3 || count <= 1024
+    for i in 0..count {
+        let value = m.found[i]
+        m.tally(f.a.time_index, (value >> 32).to_i32(), (value & 0xffff_ffff).to_u32(), allow_new)
+    }
+}
+
+pub fn Matcher.end_batch(mut m: Matcher, last: Fingerprint) -> Vec<Match> {
+    let now = last.c.time_index
+    let report: Vec<Match> = []
+    let interval = m.config.duration_blocks(m.config.print_result_every)
+    if m.config.print_result_every != 0.0 && now - m.last_print_at > interval {
+        report = m.results()
+        m.last_print_at = now
+    }
+    if m.config.keep_matches_for != 0.0 {
+        m.candidates.forget_before(now - m.config.duration_blocks(m.config.keep_matches_for))
+    }
+    report
+}
+
+priv fn by_most_matches(a: Candidate, b: Candidate) -> Ordering { b.match_count.cmp(a.match_count) }
+
+priv fn keep_best(mut best: Vec<Candidate>, limit: u64, c: Candidate) {
+    if best.len() < limit {
+        best.push(c)
+        return
+    }
+    best.sort_by(by_most_matches)
+    if c.match_count > best[limit - 1].match_count { best[limit - 1] = c }
+}
+
+pub fn Matcher.results(m: Matcher) -> Vec<Match> {
+    let c = m.config
+    let required_runs = if c.number_of_eps_per_fp == 3 { std.num.min(3, c.min_match_count) } else { c.min_pair_frame_runs }
+    let best: Vec<Candidate> = []
+    m.candidates.for_each { it =>
+        if it.frame_runs >= required_runs && it.match_count >= c.min_match_count {
+            keep_best(mut best, c.max_results, it)
+        }
+    }
+    if best.is_empty() {
+        return [Match { match_count: 0, query_start: 0.0, query_stop: 0.0, id: 0, reference_start: 0.0, reference_stop: 0.0 }]
+    }
+    best.sort_by(by_most_matches)
+    let seconds = c.seconds_per_block()
+    let matches: Vec<Match> = []
+    for it in best {
+        let delta = seconds * (it.query_t1 - it.reference_t1).to_f32()
+        let reference_start = it.first_reference_t1.to_f32() * seconds
+        let reference_stop = it.last_reference_t1.to_f32() * seconds
+        if reference_stop - reference_start >= c.min_match_time_diff {
+            matches.push(Match {
+                match_count: it.match_count
+                query_start: reference_start + delta
+                query_stop: reference_stop + delta
+                id: it.id
+                reference_start
+                reference_stop
+            })
+        }
+    }
+    matches
+}

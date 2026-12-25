@@ -1,0 +1,91 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub fn push_fixed(mut out: str, x: f64, decimals: u8) {
+    if x.is_nan() {
+        out.push(if x.to_bits() >> 63 == 1 { "-nan" } else { "nan" })
+    } else {
+        out.push_f64_ties_even(x, decimals)
+    }
+}
+
+pub fn fixed(x: f64, decimals: u8) -> str {
+    let out: str = ""
+    push_fixed(mut out, x, decimals)
+    out
+}
+
+priv fn push_point(mut out: str, p: EventPoint) {
+    out.push(", ")
+    out.push_i64(p.time_index.to_i64())
+    out.push(", ")
+    out.push_i64(p.frequency_bin.to_i64())
+    out.push(", ")
+    push_fixed(mut out, p.magnitude.to_f64(), 6)
+}
+
+pub fn Fingerprint.push_csv(f: Fingerprint, mut out: str) {
+    out.push_u64(f.key())
+    push_point(mut out, f.a)
+    push_point(mut out, f.b)
+    push_point(mut out, f.c)
+    out.push("\n")
+}
+
+pub fn Match.push_csv(m: Match, path: str, mut out: str) {
+    let start = fixed(m.query_start.to_f64(), 2)
+    let stop = fixed(m.query_stop.to_f64(), 2)
+    let reference_start = fixed(m.reference_start.to_f64(), 2)
+    let reference_stop = fixed(m.reference_stop.to_f64(), 2)
+    out.push("${m.match_count}, $start, $stop, $path, ${m.id}, $reference_start, $reference_stop\n")
+}
+
+pub fn push_header_fingerprints(mut out: str, packed: [u64]) {
+    if packed.is_empty() { return }
+    out.push("/**@file olaf_fp_ref_mem.h \n")
+    out.push(" * @brief The in-memory 'database' of fingerprints used to match queries against in the 'memory' configuration. \n")
+    out.push(" */\n#include <stdint.h>\n\n/**The array with fingerprints.*/\nconst uint64_t olaf_db_mem_fps[] = {\n")
+    for value in packed {
+        out.push_u64(value)
+        out.push(",\n")
+    }
+    out.push("};\n")
+}
+
+pub fn push_header_metadata(mut out: str, id: u32, path: str, duration: f32, fingerprints: u64) {
+    let seconds = fixed(duration.to_f64(), 6)
+    out.push("\n/** The length of the fingerprint array */\nconst size_t olaf_db_mem_fp_length      = $fingerprints;\n")
+    out.push("\n/** The single audio identifier: only one item can be stored in the memory store. */\n")
+    out.push("const uint32_t olaf_db_mem_audio_id     = $id;\n")
+    out.push("\n/** The path of the original audio file. */\nconst char* olaf_db_mem_audio_path      = \"$path\";\n")
+    out.push("\n/** The duration, in seconds, of the original audio file. */\nconst double olaf_db_mem_audio_duration = $seconds;\n")
+}
+
+@overflow(wrap)
+priv fn text_hash(text: [u8]) -> u32 {
+    let hash: u32 = 0
+    for byte in text {
+        hash += byte.to_u32()
+        if byte > 127 { hash -= 256 }
+        hash += hash << 10
+        hash ^= hash >> 6
+    }
+    hash += hash << 3
+    hash ^= hash >> 11
+    hash + (hash << 15)
+}
+
+pub fn identifier_id(name: str) -> u32 {
+    if name.len() == 0 || name.len() > 10 || (name.len() > 1 && name.byte(0) == '0') { return text_hash(name) }
+    let value: u64 = 0
+    let digits: [u8] = name
+    for digit in digits {
+        if digit < '0' || digit > '9' { return text_hash(name) }
+        value = value * 10 + (digit - '0').to_u64()
+    }
+    if value > 0xffff_ffff { text_hash(name) } else { value.to_u32() }
+}

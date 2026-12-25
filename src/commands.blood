@@ -1,0 +1,64 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+pub const EXIT_USAGE: u8 = 246
+pub const EXIT_ODD_ARGUMENTS: u8 = 253
+
+pub fn usage(message: str) -> u8 needs { std.sys.Stdio } {
+    log("$message\tolaf_c [query audio.raw audio.wav | print audio.raw audio.wav |store [raw_audio.raw audio.wav]... | stats | name_to_id file_name.mp3 | delete raw_audio.raw audio.wav ]\n")
+    EXIT_USAGE
+}
+
+pub fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
+    log("$name Unknown command: \n")
+    usage("Unknown command\n")
+}
+
+pub fn warn_without_home() needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("HOME") is .None { log("No home directory found, will use './db' as db folder") }
+}
+
+pub fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn exit_code(error: RunError) -> u8 needs { std.sys.Stdio } {
+    match error {
+        .Open { reason } => log("Olaf stream processor: $reason\n"),
+        .Read => log("Error reading FFT features\n"),
+        .Output => {}
+    }
+    1
+}
+
+pub fn Session.process_pairs(mut s: Session, args: [str]) -> u8 needs { CpuClock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() % 2 == 1 {
+        log("Error: You need to provide converted raw audio and the original file name, for example:\n\tolaf query audio.raw original_filename.mp3\n")
+        return EXIT_ODD_ARGUMENTS
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let code = s.process_one(.Some(args[i].clone()), args[i + 1])
+        if code != 0 { return code }
+        i += 2
+    }
+    0
+}
+
+pub fn Session.process_one(mut s: Session, raw_path: Option<str>, name: str) -> u8 needs { CpuClock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        s.process(raw_path, name)?
+        0
+    } catch {
+        e => exit_code(e)
+    }
+}

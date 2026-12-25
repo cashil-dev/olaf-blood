@@ -1,0 +1,129 @@
+// olaf-blood: a Blood port of the core of Olaf, Overly Lightweight Acoustic Fingerprinting
+// Olaf: Copyright (C) 2019-2025 Joren Six
+// Rust port it follows: Copyright (C) 2026 the olaf-rs contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+namespace olaf
+
+priv const BUCKET_COUNTS: [u64; 24] = [
+    193, 389, 769, 1543, 3079, 6151, 12289, 24593, 49157, 98317, 196613, 393241, 786433, 1572869, 3145739, 6291469,
+    12582917, 25165843, 50331653, 100663319, 201326611, 402653189, 805306457, 1610612741
+]
+priv const NO_NODE: u32 = 0xffff_ffff
+priv const BUCKETS_PER_ENTRY: u64 = 3
+priv const CHUNK: u32 = 64
+
+@derive(Copy, Eq, Show)
+pub struct Candidate {
+    pub reference_t1: i32
+    pub query_t1: i32
+    pub first_reference_t1: i32
+    pub last_reference_t1: i32
+    pub match_count: i32
+    pub frame_runs: i32
+    pub id: u32
+}
+
+@derive(Copy)
+priv struct Node { key: u64, value: Candidate, next: u32 }
+
+pub struct CandidateTable {
+    priv heads: Vec<u32>
+    priv chunks: Vec<Vec<Node>>
+    priv used: u32
+    priv free: u32
+    priv entries: u64
+    priv enlargements: u64
+}
+
+pub fn CandidateTable.new() -> CandidateTable {
+    CandidateTable {
+        heads: Vec.filled(BUCKET_COUNTS[0], NO_NODE)
+        chunks: []
+        used: 0
+        free: NO_NODE
+        entries: 0
+        enlargements: 0
+    }
+}
+
+pub fn CandidateTable.len(t: CandidateTable) -> u64 { t.entries }
+
+@inline(always)
+priv fn CandidateTable.bucket(t: CandidateTable, key: u64) -> u64 { ((key ^ (key >> 32)) & 0xffff_ffff) % t.heads.len() }
+
+pub fn CandidateTable.find(t: CandidateTable, key: u64) -> Option<u64> {
+    let n = t.heads[t.bucket(key)]
+    while n != NO_NODE {
+        if t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].key == key { return .Some(n.to_u64()) }
+        n = t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next
+    }
+    .None
+}
+
+pub fn CandidateTable.at(t: CandidateTable, node: u64) -> Candidate { t.chunks[node / CHUNK.to_u64()][node % CHUNK.to_u64()].value }
+
+pub fn CandidateTable.set(mut t: CandidateTable, node: u64, value: Candidate) { t.chunks[node / CHUNK.to_u64()][node % CHUNK.to_u64()].value = value }
+
+pub fn CandidateTable.insert_new(mut t: CandidateTable, key: u64, value: Candidate) {
+    if t.entries * BUCKETS_PER_ENTRY >= t.heads.len() { t.enlarge() }
+    let bucket = t.bucket(key)
+    let node = Node { key, value, next: t.heads[bucket] }
+    let n = t.free
+    if n == NO_NODE {
+        n = t.used
+        if n % CHUNK == 0 { t.chunks.push(Vec.with_capacity(CHUNK.to_u64())) }
+        t.chunks[(n / CHUNK).to_u64()].push(node)
+        t.used += 1
+    } else {
+        t.free = t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next
+        t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()] = node
+    }
+    t.heads[bucket] = n
+    t.entries += 1
+}
+
+priv fn CandidateTable.enlarge(mut t: CandidateTable) {
+    t.enlargements += 1
+    let size = if t.enlargements < BUCKET_COUNTS.len() { BUCKET_COUNTS[t.enlargements] } else { t.entries * 10 }
+    let old = std.mem.replace(mut t.heads, Vec.filled(size, NO_NODE))
+    for head in old {
+        let n = head
+        while n != NO_NODE {
+            let next = t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next
+            let bucket = t.bucket(t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].key)
+            t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next = t.heads[bucket]
+            t.heads[bucket] = n
+            n = next
+        }
+    }
+}
+
+pub fn CandidateTable.for_each(t: CandidateTable, visit: Candidate -> ()) {
+    for head in t.heads {
+        let n = head
+        while n != NO_NODE {
+            visit(t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].value)
+            n = t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next
+        }
+    }
+}
+
+pub fn CandidateTable.forget_before(mut t: CandidateTable, oldest_query_t1: i32) {
+    for bucket in 0..t.heads.len() {
+        let previous = NO_NODE
+        let n = t.heads[bucket]
+        while n != NO_NODE {
+            let next = t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next
+            if t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].value.query_t1 >= oldest_query_t1 {
+                previous = n
+            } else {
+                if previous == NO_NODE { t.heads[bucket] = next } else { t.chunks[(previous / CHUNK).to_u64()][(previous % CHUNK).to_u64()].next = next }
+                t.chunks[(n / CHUNK).to_u64()][(n % CHUNK).to_u64()].next = t.free
+                t.free = n
+                t.entries -= 1
+            }
+            n = next
+        }
+    }
+}

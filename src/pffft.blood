@@ -1,0 +1,291 @@
+// This file is a translation of PFFFT, which carries this notice:
+//
+// Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )
+//
+// Based on original fortran 77 code from FFTPACKv4 from NETLIB
+// (http://www.netlib.org/fftpack), authored by Dr Paul Swarztrauber
+// of NCAR, in 1985.
+//
+// As confirmed by the NCAR fftpack software curators, the following
+// FFTPACKv5 license applies to FFTPACKv4 sources. My changes are
+// released under the same terms.
+//
+// FFTPACK license:
+//
+// http://www.cisl.ucar.edu/css/software/fftpack5/ftpk.html
+//
+// Copyright (c) 2004 the University Corporation for Atmospheric
+// Research ("UCAR"). All rights reserved. Developed by NCAR's
+// Computational and Information Systems Laboratory, UCAR,
+// www.cisl.ucar.edu.
+//
+// Redistribution and use of the Software in source and binary forms,
+// with or without modification, is permitted provided that the
+// following conditions are met:
+//
+// - Neither the names of NCAR's Computational and Information Systems
+// Laboratory, the University Corporation for Atmospheric Research,
+// nor the names of its sponsors or contributors may be used to
+// endorse or promote products derived from this Software without
+// specific prior written permission.
+//
+// - Redistributions of source code must retain the above copyright
+// notices, this list of conditions, and the disclaimer below.
+//
+// - Redistributions in binary form must reproduce the above copyright
+// notice, this list of conditions, and the disclaimer below in the
+// documentation and/or other materials provided with the
+// distribution.
+//
+// THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+// EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+// HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+// ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+// SOFTWARE.
+
+namespace olaf
+
+pub const FFT_SIZE: u64 = 1024
+priv const VECTORS: u64 = 256
+priv const HALF_VECTORS: u64 = 128
+priv const MINUS_HSQT2: f32 = -0.7071067811865475
+priv const HSQT2: f32 = 0.7071067811865475
+
+pub struct Fft {
+    priv finalize_twiddles: Vec<simd<f32, 4>>
+    priv twiddles: Vec<f32>
+    priv work1: Vec<simd<f32, 4>>
+    priv work2: Vec<simd<f32, 4>>
+}
+
+priv fn from_bits(bits: [u32]) -> Vec<f32> { Vec.from_fn(bits.len()) { i => std.f32.from_bits(bits[i]) } }
+
+pub fn Fft.new() -> Fft {
+    let flat = from_bits(FINALIZE_TWIDDLE_BITS)
+    let zero = std.simd.f32x4.splat(0.0)
+    Fft {
+        finalize_twiddles: Vec.from_fn(HALF_VECTORS * 6 / 4) { i => std.simd.f32x4.load_slice(flat, i * 4) }
+        twiddles: from_bits(RADIX4_TWIDDLE_BITS)
+        work1: Vec.filled(VECTORS, zero)
+        work2: Vec.filled(VECTORS, zero)
+    }
+}
+
+@derive(Copy)
+priv struct Complex4 { re: simd<f32, 4>, im: simd<f32, 4> }
+
+@inline(always)
+priv fn times_conjugate(a: Complex4, wr: f32, wi: f32) -> Complex4 {
+    let br = std.simd.f32x4.splat(wr)
+    let bi = std.simd.f32x4.splat(wi)
+    Complex4 { re: a.re * br + a.im * bi, im: a.im * br - a.re * bi }
+}
+
+@inline(always)
+priv fn times(a: Complex4, br: simd<f32, 4>, bi: simd<f32, 4>) -> Complex4 {
+    Complex4 { re: a.re * br - a.im * bi, im: a.im * br + a.re * bi }
+}
+
+@inline(always)
+priv fn radix4_pass(ido: u64, l1: u64, input: [simd<f32, 4>], mut ch: [simd<f32, 4>], twiddles: [f32]) {
+    let cc = input[..VECTORS]
+    let w1 = twiddles[..ido]
+    let w2 = twiddles[ido..2 * ido]
+    let w3 = twiddles[2 * ido..3 * ido]
+    let quarter = l1 * ido
+    for block in 0..l1 {
+        let k = block * ido
+        let a0 = cc[k]
+        let a1 = cc[k + quarter]
+        let a2 = cc[k + 2 * quarter]
+        let a3 = cc[k + 3 * quarter]
+        let tr1 = a1 + a3
+        let tr2 = a0 + a2
+        ch[4 * k + 2 * ido - 1] = a0 - a2
+        ch[4 * k + 2 * ido] = a3 - a1
+        ch[4 * k] = tr1 + tr2
+        ch[4 * k + 4 * ido - 1] = tr2 - tr1
+    }
+    if ido < 2 { return }
+    for block in 0..l1 {
+        let k = block * ido
+        for half in 1..ido / 2 {
+            let i = 2 * half
+            let ic = ido - i
+            let p = k + i - 1
+            let c2 = times_conjugate(Complex4 { re: cc[p + quarter], im: cc[p + quarter + 1] }, w1[i - 2], w1[i - 1])
+            let c3 = times_conjugate(Complex4 { re: cc[p + 2 * quarter], im: cc[p + 2 * quarter + 1] }, w2[i - 2], w2[i - 1])
+            let c4 = times_conjugate(Complex4 { re: cc[p + 3 * quarter], im: cc[p + 3 * quarter + 1] }, w3[i - 2], w3[i - 1])
+            let tr1 = c2.re + c4.re
+            let tr4 = c4.re - c2.re
+            let tr2 = cc[p] + c3.re
+            let tr3 = cc[p] - c3.re
+            ch[i - 1 + 4 * k] = tr1 + tr2
+            ch[ic - 1 + 4 * k + 3 * ido] = tr2 - tr1
+            let ti1 = c2.im + c4.im
+            let ti4 = c2.im - c4.im
+            ch[i - 1 + 4 * k + 2 * ido] = ti4 + tr3
+            ch[ic - 1 + 4 * k + ido] = tr3 - ti4
+            let ti2 = cc[p + 1] + c3.im
+            let ti3 = cc[p + 1] - c3.im
+            ch[i + 4 * k] = ti1 + ti2
+            ch[ic + 4 * k + 3 * ido] = ti1 - ti2
+            ch[i + 4 * k + 2 * ido] = tr4 + ti3
+            ch[ic + 4 * k + ido] = tr4 - ti3
+        }
+    }
+    let scale = std.simd.f32x4.splat(MINUS_HSQT2)
+    for block in 0..l1 {
+        let k = block * ido
+        let last = ido - 1 + k
+        let a = cc[last + quarter]
+        let b = cc[last + 3 * quarter]
+        let first = cc[last]
+        let third = cc[last + 2 * quarter]
+        let ti1 = scale * (a + b)
+        let tr1 = scale * (b - a)
+        ch[ido - 1 + 4 * k] = tr1 + first
+        ch[ido - 1 + 4 * k + 2 * ido] = first - tr1
+        ch[4 * k + ido] = ti1 - third
+        ch[4 * k + 3 * ido] = ti1 + third
+    }
+}
+
+@inline(always)
+priv fn interleave_low(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1)])
+}
+
+@inline(always)
+priv fn interleave_high(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3)])
+}
+
+@inline(always)
+priv fn low_then_high(low: simd<f32, 4>, high: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([low.lane(0), low.lane(1), high.lane(2), high.lane(3)])
+}
+
+@inline(always)
+priv fn low_halves(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1)])
+}
+
+@inline(always)
+priv fn high_halves(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3)])
+}
+
+@derive(Copy)
+priv struct Rows { r0: simd<f32, 4>, r1: simd<f32, 4>, r2: simd<f32, 4>, r3: simd<f32, 4> }
+
+@inline(always)
+priv fn transpose(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> Rows {
+    let ab_low = interleave_low(a, b)
+    let cd_low = interleave_low(c, d)
+    let ab_high = interleave_high(a, b)
+    let cd_high = interleave_high(c, d)
+    Rows {
+        r0: low_halves(ab_low, cd_low)
+        r1: high_halves(ab_low, cd_low)
+        r2: low_halves(ab_high, cd_high)
+        r3: high_halves(ab_high, cd_high)
+    }
+}
+
+@inline(always)
+priv fn finalize_block(in0: simd<f32, 4>, in1: simd<f32, 4>, rest: [simd<f32, 4>], e: [simd<f32, 4>], mut out: [simd<f32, 4>]) {
+    let r = transpose(in0, rest[0], rest[2], rest[4])
+    let i = transpose(in1, rest[1], rest[3], rest[5])
+    let c1 = times(Complex4 { re: r.r1, im: i.r1 }, e[0], e[1])
+    let c2 = times(Complex4 { re: r.r2, im: i.r2 }, e[2], e[3])
+    let c3 = times(Complex4 { re: r.r3, im: i.r3 }, e[4], e[5])
+    let sr0 = r.r0 + c2.re
+    let dr0 = r.r0 - c2.re
+    let sr1 = c1.re + c3.re
+    let dr1 = c3.re - c1.re
+    let si0 = i.r0 + c2.im
+    let di0 = i.r0 - c2.im
+    let si1 = c1.im + c3.im
+    let di1 = c3.im - c1.im
+    out[0] = sr0 + sr1
+    out[6] = sr0 - sr1
+    out[1] = si0 + si1
+    out[7] = si1 - si0
+    out[2] = dr0 + di1
+    out[4] = dr0 - di1
+    out[3] = dr1 - di0
+    out[5] = dr1 + di0
+}
+
+@inline(always)
+priv fn with_lane0(v: simd<f32, 4>, x: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([x, v.lane(1), v.lane(2), v.lane(3)])
+}
+
+priv fn finalize(work: [simd<f32, 4>], twiddles: [simd<f32, 4>], mut out: [simd<f32, 4>]) {
+    let input = work[..VECTORS]
+    let e = twiddles[..HALF_VECTORS * 6 / 4]
+    let zero = std.simd.f32x4.splat(0.0)
+    let cr = input[0].to_array()
+    let ci = input[VECTORS - 1].to_array()
+    finalize_block(zero, zero, input[1..7], e[0..6], mut out[0..8])
+    out[0] = with_lane0(out[0], (cr[0] + cr[2]) + (cr[1] + cr[3]))
+    out[1] = with_lane0(out[1], (cr[0] + cr[2]) - (cr[1] + cr[3]))
+    out[4] = with_lane0(out[4], cr[0] - cr[2])
+    out[5] = with_lane0(out[5], cr[3] - cr[1])
+    out[2] = with_lane0(out[2], ci[0] + HSQT2 * (ci[1] - ci[3]))
+    out[3] = with_lane0(out[3], -ci[2] - HSQT2 * (ci[1] + ci[3]))
+    out[6] = with_lane0(out[6], ci[0] - HSQT2 * (ci[1] - ci[3]))
+    out[7] = with_lane0(out[7], ci[2] - HSQT2 * (ci[1] + ci[3]))
+    for k in 1..HALF_VECTORS / 4 {
+        let at = 8 * k
+        finalize_block(input[at - 1], input[at], input[at + 1..at + 7], e[6 * k..6 * k + 6], mut out[at..at + 8])
+    }
+}
+
+@inline(always)
+priv fn reversed_copy(input: [simd<f32, 4>], offset: u64, mut out: [simd<f32, 4>], end: u64) {
+    let first_low = interleave_low(input[offset], input[offset + 1])
+    let previous_high = interleave_high(input[offset], input[offset + 1])
+    out[end - 1] = low_then_high(previous_high, first_low)
+    for k in 1..HALF_VECTORS / 4 {
+        let low = interleave_low(input[offset + 8 * k], input[offset + 8 * k + 1])
+        let high = interleave_high(input[offset + 8 * k], input[offset + 8 * k + 1])
+        out[end - 2 * k] = low_then_high(low, previous_high)
+        out[end - 2 * k - 1] = low_then_high(high, low)
+        previous_high = high
+    }
+    out[end - HALF_VECTORS / 2] = low_then_high(first_low, previous_high)
+}
+
+priv fn reorder(work: [simd<f32, 4>], mut out: [simd<f32, 4>]) {
+    let input = work[..VECTORS]
+    let quarter = HALF_VECTORS / 4
+    for k in 0..quarter {
+        out[2 * k] = interleave_low(input[8 * k], input[8 * k + 1])
+        out[2 * k + 1] = interleave_high(input[8 * k], input[8 * k + 1])
+        out[2 * (2 * quarter + k)] = interleave_low(input[8 * k + 4], input[8 * k + 5])
+        out[2 * (2 * quarter + k) + 1] = interleave_high(input[8 * k + 4], input[8 * k + 5])
+    }
+    reversed_copy(input, 2, mut out, HALF_VECTORS)
+    reversed_copy(input, 6, mut out, VECTORS)
+}
+
+pub fn Fft.input(mut plan: Fft) -> [simd<f32, 4>] { plan.work1.view_of_mut()[..VECTORS] }
+
+pub fn Fft.forward(mut plan: Fft) {
+    let w: [f32] = plan.twiddles
+    radix4_pass(1, 64, plan.work1, mut plan.work2[..VECTORS], w[252..])
+    radix4_pass(4, 16, plan.work2, mut plan.work1[..VECTORS], w[240..])
+    radix4_pass(16, 4, plan.work1, mut plan.work2[..VECTORS], w[192..])
+    radix4_pass(64, 1, plan.work2, mut plan.work1[..VECTORS], w)
+    finalize(plan.work1, plan.finalize_twiddles, mut plan.work2[..VECTORS])
+    reorder(plan.work2, mut plan.work1[..VECTORS])
+}
+
+pub fn Fft.output(plan: Fft) -> [simd<f32, 4>] { plan.work1.view_of()[..VECTORS] }
